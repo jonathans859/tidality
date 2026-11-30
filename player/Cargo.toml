@@ -17,8 +17,9 @@ serde.workspace = true
 serde_json.workspace = true
 bytes.workspace = true
 stream-download.workspace = true
-# The spectrum for checking whether a lossless track is what it says (inspect.rs).
-realfft = "3.5"
+# The spectrum for checking whether a lossless track is what it says (inspect.rs). Without
+# its SIMD code, which made the exe 0.5 MB bigger for a few milliseconds per track.
+rustfft = { version = "6.4", default-features = false }
 
 # WASAPI exclusive mode, opt-in: cpal opens shared-mode streams only.
 [target.'cfg(target_os = "windows")'.dependencies]

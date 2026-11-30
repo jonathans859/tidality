@@ -1981,15 +1981,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ebe3170012078772481d436f07d89252ed3334a1173de1ea99247459a2931313"
 
 [[package]]
-name = "realfft"
-version = "3.5.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "538895ccf2006b473aafbe8d72770e21038961ab67aae34f3c577485fc703a7d"
-dependencies = [
- "rustfft",
-]
-
-[[package]]
 name = "redox_syscall"
 version = "0.9.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2860,9 +2851,9 @@ dependencies = [
  "bytes",
  "cpal",
  "quick-xml 0.41.0",
- "realfft",
  "reqwest",
  "rtrb",
+ "rustfft",
  "rustls",
  "serde",
  "serde_json",

@@ -17,7 +17,7 @@
 
 use std::sync::{Arc, Mutex};
 
-use realfft::{RealFftPlanner, RealToComplex, num_complex::Complex};
+use rustfft::{Fft, FftDirection, algorithm::Radix4, num_complex::Complex};
 
 use crate::{Error, Source, StreamFormat};
 
@@ -153,7 +153,9 @@ struct Inspector {
     gap: usize,
     window: Vec<f32>,
     hann: Vec<f32>,
-    fft: Arc<dyn RealToComplex<f32>>,
+    /// Radix-4 alone, not rustfft's planner: the window is a power of two, and the planner
+    /// would bring every other algorithm into the exe.
+    fft: Radix4<f32>,
     spectrum: Vec<Complex<f32>>,
     scratch: Vec<Complex<f32>>,
     /// Summed power per bin over the windows taken.
@@ -163,7 +165,7 @@ struct Inspector {
 
 impl Inspector {
     fn new(format: &StreamFormat, slot: InspectionSlot, gap: usize) -> Self {
-        let fft = RealFftPlanner::<f32>::new().plan_fft_forward(WINDOW);
+        let fft = Radix4::new(WINDOW, FftDirection::Forward);
         let hann = (0..WINDOW)
             .map(|i| (0.5 - 0.5 * (std::f64::consts::TAU * i as f64 / WINDOW as f64).cos()) as f32)
             .collect();
@@ -181,8 +183,8 @@ impl Inspector {
             gap,
             window: Vec::with_capacity(WINDOW),
             hann,
-            spectrum: fft.make_output_vec(),
-            scratch: fft.make_scratch_vec(),
+            spectrum: vec![Complex::default(); WINDOW],
+            scratch: vec![Complex::default(); fft.get_inplace_scratch_len()],
             power: vec![0.0; WINDOW / 2 + 1],
             windows: 0,
             fft,
@@ -224,12 +226,13 @@ impl Inspector {
         if rms < QUIET {
             return;
         }
-        for (x, w) in self.window.iter_mut().zip(&self.hann) {
-            *x *= w;
+        // A complex transform of real samples: twice the work of a real one, a few
+        // milliseconds per track all told.
+        for ((c, x), w) in self.spectrum.iter_mut().zip(&self.window).zip(&self.hann) {
+            *c = Complex::new(x * w, 0.0);
         }
-        if self.fft.process_with_scratch(&mut self.window, &mut self.spectrum, &mut self.scratch).is_err() {
-            return;
-        }
+        self.fft.process_with_scratch(&mut self.spectrum, &mut self.scratch);
+        // The bins up to Nyquist; the rest mirror them.
         for (p, c) in self.power.iter_mut().zip(&self.spectrum) {
             *p += f64::from(c.norm_sqr());
         }
