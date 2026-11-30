@@ -25,6 +25,7 @@ cpal = "0.18"
 rtrb = "0.4"
 homeport = "0.1"
 anyhow = "1"
+tracing = "0.1"
 quick-xml = "0.41"
 bytes = "1"
 stream-download = { version = "0.25", default-features = false, features = ["reqwest"] }

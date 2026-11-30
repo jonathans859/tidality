@@ -1,15 +1,25 @@
-//! TIDAL API access for Tidality: credentials, login, session, playback info.
+//! Tidality's core: TIDAL API access (credentials, login, session, catalog, playback
+//! info) and the [`Engine`] that runs it, with playback, off the UI thread.
 //!
 //! Built on `tidlers`. This crate never ships client credentials of its own:
 //! the caller supplies them (see [`Credentials`]), because TIDAL rotates them.
 
+pub mod catalog;
 mod credentials;
+pub mod engine;
+mod files;
 mod quality;
 mod session;
+mod settings;
 
+pub use catalog::{AlbumItem, ArtistItem, Container, PlaylistItem, SearchResults, TrackItem};
 pub use credentials::{ClientPair, Credentials};
+pub use engine::{
+    Account, AudioFormat, AudioOutput, Command, Engine, Event, EventSink, Failure, NowPlaying, PlayFailure,
+};
 pub use quality::Quality;
 pub use session::{DeviceLogin, LoginKind, PlaybackInfo, Session, TrackSummary};
+pub use settings::Settings;
 
 pub use tidlers::TidalError;
 

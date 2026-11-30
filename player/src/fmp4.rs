@@ -137,12 +137,12 @@ pub fn parse_init(data: &[u8]) -> Result<InitInfo, Error> {
     let total_samples = packed & 0xf_ffff_ffff;
 
     let (mut default_sample_duration, mut default_sample_size) = (0, 0);
-    if let Some(mvex) = find(moov.body, b"mvex")? {
-        if let Some(trex) = find(mvex.body, b"trex")? {
-            // version/flags, track_id, sample_description_index, duration, size, flags
-            default_sample_duration = be_u32(trex.body, 12)?;
-            default_sample_size = be_u32(trex.body, 16)?;
-        }
+    if let Some(mvex) = find(moov.body, b"mvex")?
+        && let Some(trex) = find(mvex.body, b"trex")?
+    {
+        // version/flags, track_id, sample_description_index, duration, size, flags
+        default_sample_duration = be_u32(trex.body, 12)?;
+        default_sample_size = be_u32(trex.body, 16)?;
     }
 
     Ok(InitInfo {

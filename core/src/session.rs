@@ -4,11 +4,12 @@ use tidlers::{
     TidalClient, TidalError,
     auth::TidalAuth,
     client::models::{
-        playback::AssetPresentation, track::config::TrackPlaybackInfoConfig,
-        track::playback::JsonTrackManifest,
+        playback::AssetPresentation, playlist::PlaylistMedia, track::Track,
+        track::config::TrackPlaybackInfoConfig, track::playback::JsonTrackManifest,
     },
 };
 
+use crate::catalog::{self, AlbumItem, ArtistItem, Container, PlaylistItem, SearchResults, TrackItem};
 use crate::{Credentials, Quality};
 
 /// Refresh the access token when less than this many seconds are left.
@@ -259,6 +260,153 @@ impl Session {
             album_replay_gain: r.album_replay_gain,
             album_peak_amplitude: r.album_peak_amplitude,
         })
+    }
+}
+
+/// Most tracks one listing loads. Beyond it the list is cut off, not paged.
+const MAX_LISTING: u32 = 500;
+/// The API's largest page.
+const PAGE: u32 = 100;
+
+impl Session {
+    /// Searches tracks, albums, artists and playlists in one request.
+    pub async fn search(&self, query: &str, limit: u32) -> Result<SearchResults, TidalError> {
+        use tidlers::client::models::search::config::{SearchConfig, SearchType};
+        let r = self
+            .client
+            .search(SearchConfig {
+                query: query.to_string(),
+                include_contributors: false,
+                include_did_you_mean: false,
+                include_user_playlists: false,
+                supports_user_data: false,
+                types: vec![SearchType::Tracks, SearchType::Albums, SearchType::Artists, SearchType::Playlists],
+                limit,
+                offset: 0,
+            })
+            .await?;
+        let names = |a: &[tidlers::client::models::search::SearchArtistSummary]| {
+            a.iter().filter_map(|a| a.name.clone()).collect::<Vec<_>>()
+        };
+        Ok(SearchResults {
+            query: query.to_string(),
+            tracks: r
+                .tracks
+                .map(|s| s.items)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|t| TrackItem {
+                    id: t.id,
+                    artists: names(&t.artists),
+                    album: t.album.map(|a| a.title),
+                    hires: catalog::has_hires(t.media_metadata.as_ref().map(|m| m.tags.as_slice())),
+                    title: t.title,
+                    version: catalog::version(t.version),
+                    duration_secs: t.duration,
+                    track_number: t.track_number,
+                    audio_quality: t.audio_quality.unwrap_or_default(),
+                    explicit: t.explicit,
+                    streamable: t.allow_streaming.unwrap_or(true) && t.stream_ready.unwrap_or(true),
+                })
+                .collect(),
+            albums: r
+                .albums
+                .map(|s| s.items)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|a| AlbumItem {
+                    id: a.id,
+                    artists: names(&a.artists),
+                    year: catalog::year(a.release_date.as_deref()),
+                    hires: catalog::has_hires(a.media_metadata.as_ref().map(|m| m.tags.as_slice())),
+                    title: a.title,
+                    version: catalog::version(a.version),
+                    track_count: a.number_of_tracks,
+                    explicit: a.explicit.unwrap_or(false),
+                })
+                .collect(),
+            artists: r
+                .artists
+                .map(|s| s.items)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|a| ArtistItem { id: a.id, name: a.name })
+                .collect(),
+            playlists: r
+                .playlists
+                .map(|s| s.items)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|p| PlaylistItem {
+                    uuid: p.uuid,
+                    title: p.title,
+                    track_count: p.number_of_tracks,
+                })
+                .collect(),
+        })
+    }
+
+    /// The tracks a container opens to: an album's, a playlist's (videos left out), or an
+    /// artist's top tracks.
+    pub async fn container_tracks(&self, container: &Container) -> Result<Vec<TrackItem>, TidalError> {
+        let mut out = Vec::new();
+        match container {
+            Container::Album(album) => {
+                let mut offset = 0;
+                loop {
+                    let page = self.client.get_album_items(album.id.to_string(), Some(PAGE), Some(offset)).await?;
+                    let got = page.items.len() as u32;
+                    out.extend(page.items.into_iter().map(|e| track_item(e.item)));
+                    offset += got;
+                    if got == 0 || offset >= page.total_number_of_items.max(0) as u32 || offset >= MAX_LISTING {
+                        break;
+                    }
+                }
+            }
+            Container::Playlist(playlist) => {
+                let mut offset = 0;
+                loop {
+                    let page = self
+                        .client
+                        .get_playlist_items(playlist.uuid.as_str(), Some(PAGE), Some(offset), None, None)
+                        .await?;
+                    let got = page.items.len() as u32;
+                    out.extend(page.items.into_iter().filter_map(|i| match i.item {
+                        PlaylistMedia::Track(t) => Some(track_item(t)),
+                        PlaylistMedia::Video(_) => None,
+                    }));
+                    offset += got;
+                    if got == 0 || u64::from(offset) >= page.total_number_of_items || offset >= MAX_LISTING {
+                        break;
+                    }
+                }
+            }
+            Container::Artist(artist) => {
+                let page = self.client.get_artist_tracks(artist.id.to_string(), Some(PAGE), Some(0)).await?;
+                out.extend(page.items.into_iter().map(track_item));
+            }
+        }
+        Ok(out)
+    }
+}
+
+fn track_item(t: Track) -> TrackItem {
+    let mut artists: Vec<String> = t.artists.iter().map(|a| a.name.clone()).collect();
+    if artists.is_empty() {
+        artists.push(t.artist.name.clone());
+    }
+    TrackItem {
+        id: t.id,
+        artists,
+        album: t.album.map(|a| a.title),
+        hires: catalog::has_hires(t.media_metadata.as_ref().map(|m| m.tags.as_slice())),
+        title: t.title,
+        version: catalog::version(t.version),
+        duration_secs: t.duration,
+        track_number: Some(t.track_number).filter(|n| *n > 0),
+        audio_quality: t.audio_quality,
+        explicit: t.explicit,
+        streamable: t.allow_streaming && t.stream_ready,
     }
 }
 
