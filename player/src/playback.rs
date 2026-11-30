@@ -1,5 +1,9 @@
-//! One track playing: a decode thread feeding a lock-free ring buffer that
+//! One output stream playing: a decode thread feeding a lock-free ring buffer that
 //! the cpal output callback drains.
+//!
+//! Gapless: a source handed over with [`Playback::set_next`] is decoded straight
+//! after the current one into the same ring, so there is no gap between them. That
+//! needs the same sample rate and channel count; anything else needs a new stream.
 //!
 //! The output stream opens at the track's own sample rate and channel count,
 //! so nothing in Tidality resamples. What the OS does with it is reported in
@@ -56,12 +60,22 @@ impl OutputInfo {
     }
 }
 
-#[derive(Default)]
+/// No track change is waiting to be heard.
+const NO_BOUNDARY: u64 = u64::MAX;
+
 struct Shared {
     volume: AtomicU32,
     paused: AtomicBool,
     flush: AtomicBool,
+    /// Frame in the track at which `track_start` was heard.
     base_frame: AtomicU64,
+    /// `played` when the track now heard started (0 after a flush).
+    track_start: AtomicU64,
+    /// `played` at which the next track starts, or `NO_BOUNDARY`. Frames since the
+    /// last flush, like `played`, and counted by the decode thread as it writes.
+    boundary: AtomicU64,
+    /// Track changes the output has played through.
+    transitions: AtomicU64,
     /// Where the next flush puts `base_frame`; set before raising `flush`.
     seek_frame: AtomicU64,
     played: AtomicU64,
@@ -71,6 +85,40 @@ struct Shared {
     flushes: AtomicU64,
     underruns: AtomicU64,
     error: Mutex<Option<String>>,
+    /// The source to play after the current one, until the decode thread takes it.
+    next: Mutex<Option<Box<dyn Source>>>,
+    /// What the decode thread switched to, for [`Playback::poll_transition`].
+    switched: Mutex<Option<TrackInfo>>,
+}
+
+impl Default for Shared {
+    fn default() -> Self {
+        Self {
+            volume: AtomicU32::default(),
+            paused: AtomicBool::default(),
+            flush: AtomicBool::default(),
+            base_frame: AtomicU64::default(),
+            track_start: AtomicU64::default(),
+            boundary: AtomicU64::new(NO_BOUNDARY),
+            transitions: AtomicU64::default(),
+            seek_frame: AtomicU64::default(),
+            played: AtomicU64::default(),
+            decoder_done: AtomicBool::default(),
+            finished: AtomicBool::default(),
+            started: AtomicBool::default(),
+            flushes: AtomicU64::default(),
+            underruns: AtomicU64::default(),
+            error: Mutex::default(),
+            next: Mutex::default(),
+            switched: Mutex::default(),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct TrackInfo {
+    format: StreamFormat,
+    duration: Option<f64>,
 }
 
 enum Command {
@@ -83,8 +131,12 @@ pub struct Playback {
     commands: mpsc::Sender<Command>,
     _stream: cpal::Stream,
     decode_thread: Option<thread::JoinHandle<()>>,
-    format: StreamFormat,
-    duration: Option<f64>,
+    /// The track being heard.
+    track: Mutex<TrackInfo>,
+    /// Transitions taken into `track` so far.
+    seen_transitions: AtomicU64,
+    sample_rate: u32,
+    channels: u16,
     output: OutputInfo,
 }
 
@@ -137,6 +189,7 @@ impl Playback {
                             chunk.commit_all();
                         }
                         cb.base_frame.store(cb.seek_frame.load(Ordering::Relaxed), Ordering::Relaxed);
+                        cb.track_start.store(0, Ordering::Relaxed);
                         cb.played.store(0, Ordering::Relaxed);
                         // Waiting for the network after a seek isn't an underrun.
                         cb.started.store(false, Ordering::Relaxed);
@@ -187,7 +240,19 @@ impl Playback {
                     if n > 0 {
                         cb.started.store(true, Ordering::Relaxed);
                     }
-                    cb.played.fetch_add((n / channels) as u64, Ordering::Relaxed);
+                    let played = cb.played.fetch_add((n / channels) as u64, Ordering::Relaxed) + (n / channels) as u64;
+                    let boundary = cb.boundary.load(Ordering::Acquire);
+                    if played >= boundary
+                        && cb
+                            .boundary
+                            .compare_exchange(boundary, NO_BOUNDARY, Ordering::AcqRel, Ordering::Relaxed)
+                            .is_ok()
+                    {
+                        // The next track is now being heard, from its first frame.
+                        cb.base_frame.store(0, Ordering::Relaxed);
+                        cb.track_start.store(boundary, Ordering::Relaxed);
+                        cb.transitions.fetch_add(1, Ordering::Release);
+                    }
                     if n < want {
                         if cb.decoder_done.load(Ordering::Acquire) {
                             if consumer.is_empty() {
@@ -221,14 +286,17 @@ impl Playback {
             commands: tx,
             _stream: stream,
             decode_thread: Some(decode_thread),
-            format,
-            duration,
+            sample_rate: format.sample_rate,
+            channels: format.channels,
+            track: Mutex::new(TrackInfo { format, duration }),
+            seen_transitions: AtomicU64::new(0),
             output,
         })
     }
 
-    pub fn format(&self) -> &StreamFormat {
-        &self.format
+    /// The format of the track being heard.
+    pub fn format(&self) -> StreamFormat {
+        self.track.lock().unwrap().format.clone()
     }
 
     pub fn output(&self) -> &OutputInfo {
@@ -236,20 +304,56 @@ impl Playback {
     }
 
     pub fn duration_secs(&self) -> Option<f64> {
-        self.duration
+        self.track.lock().unwrap().duration
     }
 
     /// Seconds into the track of what is being heard (to within the device buffer).
     pub fn position_secs(&self) -> f64 {
-        let frames = self.shared.base_frame.load(Ordering::Relaxed)
-            + self.shared.played.load(Ordering::Relaxed);
-        frames as f64 / self.format.sample_rate as f64
+        let played = self.shared.played.load(Ordering::Relaxed);
+        let start = self.shared.track_start.load(Ordering::Relaxed);
+        let frames = self.shared.base_frame.load(Ordering::Relaxed) + played.saturating_sub(start);
+        frames as f64 / self.sample_rate as f64
     }
 
     pub fn seek_to(&self, secs: f64) {
         // Holding a seek key at the end plays out the end rather than cutting it.
-        let max = self.duration.map(|d| (d - 1.0).max(0.0)).unwrap_or(f64::MAX);
+        let max = self.duration_secs().map(|d| (d - 1.0).max(0.0)).unwrap_or(f64::MAX);
         let _ = self.commands.send(Command::SeekTo(secs.clamp(0.0, max)));
+    }
+
+    /// Whether a source in `format` can follow the current one without a gap.
+    pub fn can_follow(&self, format: &StreamFormat) -> bool {
+        format.sample_rate == self.sample_rate && format.channels == self.channels
+    }
+
+    /// Hands over the source to play straight after the current one, replacing any
+    /// handed over before. A source this stream can't play comes back.
+    pub fn set_next(&self, source: Box<dyn Source>) -> Result<(), Box<dyn Source>> {
+        if !self.can_follow(source.format()) {
+            return Err(source);
+        }
+        *self.shared.next.lock().unwrap() = Some(source);
+        Ok(())
+    }
+
+    /// Takes back the source handed over with [`set_next`](Self::set_next), if the decode
+    /// thread hasn't started on it yet.
+    pub fn take_next(&self) -> Option<Box<dyn Source>> {
+        self.shared.next.lock().unwrap().take()
+    }
+
+    /// Whether the next track has started to be heard since the last call. The format,
+    /// duration and position then describe it.
+    pub fn poll_transition(&self) -> bool {
+        let done = self.shared.transitions.load(Ordering::Acquire);
+        if self.seen_transitions.load(Ordering::Relaxed) >= done {
+            return false;
+        }
+        self.seen_transitions.fetch_add(1, Ordering::Relaxed);
+        if let Some(info) = self.shared.switched.lock().unwrap().take() {
+            *self.track.lock().unwrap() = info;
+        }
+        true
     }
 
     pub fn seek_by(&self, delta: f64) {
@@ -305,6 +409,11 @@ fn decode_loop(
 ) -> Result<(), Error> {
     let mut pending: Vec<f32> = Vec::with_capacity(16 * 1024);
     let mut offset = 0usize;
+    // Frames written since the last flush, in the callback's `played` terms.
+    let mut written = 0u64;
+    // The track still being heard after switching to the next, kept until the output
+    // reaches the boundary, so a seek in its last moments can go back to it.
+    let mut previous: Option<Box<dyn Source>> = None;
     loop {
         // Collapse a burst of seeks into the last one.
         let mut seek = None;
@@ -315,25 +424,67 @@ fn decode_loop(
             }
         }
         if let Some(t) = seek {
+            if let Some(prev) = previous.take() {
+                let boundary = shared.boundary.load(Ordering::Acquire);
+                if boundary != NO_BOUNDARY
+                    && shared
+                        .boundary
+                        .compare_exchange(boundary, NO_BOUNDARY, Ordering::AcqRel, Ordering::Relaxed)
+                        .is_ok()
+                {
+                    // The seek is in the track still being heard: undo the switch.
+                    let mut next = std::mem::replace(&mut source, prev);
+                    *shared.switched.lock().unwrap() = None;
+                    if next.seek(0.0).is_ok() {
+                        let mut slot = shared.next.lock().unwrap();
+                        if slot.is_none() {
+                            *slot = Some(next);
+                        }
+                    }
+                }
+            }
             seek_and_flush(source.as_mut(), t, shared)?;
             pending.clear();
             offset = 0;
+            written = 0;
+        }
+        if previous.is_some() && shared.boundary.load(Ordering::Acquire) == NO_BOUNDARY {
+            previous = None;
         }
 
         if offset >= pending.len() {
             pending.clear();
             offset = 0;
             if shared.decoder_done.load(Ordering::Acquire) {
+                // A next track handed over late, while the end still plays.
+                if !shared.finished.load(Ordering::Acquire)
+                    && let Some(next) = shared.next.lock().unwrap().take()
+                {
+                    shared.decoder_done.store(false, Ordering::Release);
+                    switch_to(next, &mut source, &mut previous, written, shared);
+                    continue;
+                }
                 // Track ended; stay alive so a seek back can restart it.
                 match rx.recv_timeout(Duration::from_millis(50)) {
                     Ok(Command::Stop) | Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(()),
-                    Ok(Command::SeekTo(t)) => seek_and_flush(source.as_mut(), t, shared)?,
+                    Ok(Command::SeekTo(t)) => {
+                        seek_and_flush(source.as_mut(), t, shared)?;
+                        written = 0;
+                    }
                     Err(mpsc::RecvTimeoutError::Timeout) => {}
                 }
                 continue;
             }
             if !source.decode_next(&mut pending)? {
-                shared.decoder_done.store(true, Ordering::Release);
+                if shared.boundary.load(Ordering::Acquire) != NO_BOUNDARY {
+                    // A very short track: the last change hasn't been heard yet.
+                    thread::sleep(Duration::from_millis(5));
+                    continue;
+                }
+                match shared.next.lock().unwrap().take() {
+                    Some(next) => switch_to(next, &mut source, &mut previous, written, shared),
+                    None => shared.decoder_done.store(true, Ordering::Release),
+                }
             }
             continue;
         }
@@ -353,8 +504,23 @@ fn decode_loop(
             b.copy_from_slice(&src[a.len()..]);
             chunk.commit_all();
             offset += n;
+            written += (n / channels) as u64;
         }
     }
+}
+
+/// Starts decoding `next` where the current source ended, `written` frames in.
+fn switch_to(
+    next: Box<dyn Source>,
+    source: &mut Box<dyn Source>,
+    previous: &mut Option<Box<dyn Source>>,
+    written: u64,
+    shared: &Shared,
+) {
+    *shared.switched.lock().unwrap() =
+        Some(TrackInfo { format: next.format().clone(), duration: next.duration_secs() });
+    *previous = Some(std::mem::replace(source, next));
+    shared.boundary.store(written, Ordering::Release);
 }
 
 /// Seeks the source, then waits for the callback to empty the ring so old
@@ -363,6 +529,7 @@ fn seek_and_flush(source: &mut dyn Source, secs: f64, shared: &Shared) -> Result
     let frame = source.seek(secs)?;
     shared.decoder_done.store(false, Ordering::Release);
     shared.finished.store(false, Ordering::Release);
+    shared.boundary.store(NO_BOUNDARY, Ordering::Release);
     shared.seek_frame.store(frame, Ordering::Relaxed);
     shared.flush.store(true, Ordering::Release);
     let deadline = Instant::now() + Duration::from_secs(1);
