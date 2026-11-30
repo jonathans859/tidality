@@ -31,7 +31,7 @@ pub use tidality_player::queue::Repeat;
 pub use tidality_player::{ExclusiveFailure, Finding, Inspection, OutputPrefs, output_devices};
 pub use quality::Quality;
 pub use session::{DeviceLogin, LoginKind, PlaybackInfo, Session, TrackSummary};
-pub use settings::{Settings, UpdateChannel};
+pub use settings::{Layout, Settings, UpdateChannel};
 pub use vault::config_key;
 
 pub use tidlers::TidalError;

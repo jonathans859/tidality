@@ -1,9 +1,9 @@
-//! The Settings dialog: where the sound goes, and updates.
+//! The Settings dialog: where the sound goes, what each view shows, and updates.
 //!
 //! Standard controls only, each label created right before its control so screen readers
 //! name the control after it. OK is the default button and Escape cancels.
 
-use tidality_core::{OutputPrefs, Settings, UpdateChannel};
+use tidality_core::{Layout, OutputPrefs, Settings, UpdateChannel};
 use wxdragon::prelude::*;
 
 use crate::strings as s;
@@ -13,6 +13,7 @@ const PAD: i32 = 6;
 /// What the dialog was closed with.
 pub(super) struct Chosen {
     pub output: OutputPrefs,
+    pub layout: Layout,
     pub check_for_updates: bool,
     pub update_channel: UpdateChannel,
 }
@@ -50,6 +51,16 @@ pub(super) fn show(parent: &Frame, current: &Settings) -> Option<Chosen> {
     let applies = StaticText::builder(&panel).with_label(s::SETTINGS_OUTPUT_APPLIES).build();
     sizer.add(&applies, 0, SizerFlag::All, PAD);
 
+    let check_box = |label: &str, value: bool| {
+        let c = CheckBox::builder(&panel).with_label(label).build();
+        c.set_value(value);
+        sizer.add(&c, 0, SizerFlag::All | SizerFlag::Expand, PAD);
+        c
+    };
+    let queue_in_main = check_box(s::SETTINGS_QUEUE_IN_MAIN, current.layout.queue_in_main);
+    let queue_in_player = check_box(s::SETTINGS_QUEUE_IN_PLAYER, current.layout.queue_in_player);
+    let search_in_player = check_box(s::SETTINGS_SEARCH_IN_PLAYER, current.layout.search_in_player);
+
     let check = CheckBox::builder(&panel).with_label(s::SETTINGS_CHECK_UPDATES).build();
     check.set_value(current.check_for_updates);
     sizer.add(&check, 0, SizerFlag::All | SizerFlag::Expand, PAD);
@@ -82,6 +93,11 @@ pub(super) fn show(parent: &Frame, current: &Settings) -> Option<Chosen> {
         output: OutputPrefs {
             device: device.get_selection().and_then(|i| devices.get(i as usize).cloned()).flatten(),
             exclusive: exclusive.as_ref().is_some_and(CheckBox::get_value),
+        },
+        layout: Layout {
+            queue_in_main: queue_in_main.get_value(),
+            queue_in_player: queue_in_player.get_value(),
+            search_in_player: search_in_player.get_value(),
         },
         check_for_updates: check.get_value(),
         update_channel: channel.get_selection().and_then(|i| channels.get(i as usize).copied()).unwrap_or_default(),

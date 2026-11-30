@@ -28,6 +28,25 @@ pub struct Settings {
     /// Look for a new version at each start.
     pub check_for_updates: bool,
     pub update_channel: UpdateChannel,
+    /// Which lists each view shows.
+    pub layout: Layout,
+}
+
+/// Which lists the main view and the player view show. The main view always has the search
+/// and its results, and the player view its controls.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Layout {
+    pub queue_in_main: bool,
+    pub queue_in_player: bool,
+    /// The search, kind and results in the player view too.
+    pub search_in_player: bool,
+}
+
+impl Default for Layout {
+    fn default() -> Self {
+        Self { queue_in_main: true, queue_in_player: true, search_in_player: false }
+    }
 }
 
 /// Which releases to update to.
@@ -54,6 +73,7 @@ impl Default for Settings {
             // On by default, also for settings files from before it existed.
             check_for_updates: true,
             update_channel: UpdateChannel::Stable,
+            layout: Layout::default(),
         }
     }
 }
@@ -89,5 +109,8 @@ mod tests {
         assert!(s.check_for_updates, "an older file leaves update checks on");
         assert!(!s.exclusive);
         assert_eq!(s.update_channel, UpdateChannel::Stable);
+        assert_eq!(s.layout, Layout::default());
+        let s: Settings = serde_json::from_str(r#"{"layout":{"queue_in_main":false}}"#).unwrap();
+        assert!(!s.layout.queue_in_main && s.layout.queue_in_player && !s.layout.search_in_player);
     }
 }

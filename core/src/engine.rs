@@ -29,7 +29,7 @@ use crate::catalog::{
 };
 use crate::discover::Resolved;
 use crate::links::Link;
-use crate::settings::{Settings, UpdateChannel};
+use crate::settings::{Layout, Settings, UpdateChannel};
 use crate::{Credentials, LoginKind, Quality, Session};
 
 const CREDENTIALS_FILE: &str = "credentials.json";
@@ -125,6 +125,7 @@ pub enum Command {
     /// Whether to look for updates at start, and on which channel. Kept in the settings for
     /// the front end, which does the looking.
     SetUpdates { check: bool, channel: UpdateChannel },
+    SetLayout(Layout),
     /// Answered by [`Event::Position`].
     QueryPosition,
 }
@@ -912,6 +913,10 @@ impl Core {
             Command::SetUpdates { check, channel } => {
                 self.settings.check_for_updates = check;
                 self.settings.update_channel = channel;
+                self.save_settings();
+            }
+            Command::SetLayout(layout) => {
+                self.settings.layout = layout;
                 self.save_settings();
             }
             Command::QueryPosition => {

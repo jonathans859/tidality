@@ -19,7 +19,7 @@ pub const MENU_LOG_OUT: &str = "Log &out";
 pub const MENU_LOG_OUT_HELP: &str = "Forget this TIDAL login and log in again";
 pub const MENU_EXIT: &str = "E&xit\tCtrl+Q";
 pub const MENU_SETTINGS: &str = "&Settings\u{2026}\tCtrl+,";
-pub const MENU_SETTINGS_HELP: &str = "The output device, exclusive mode and updates";
+pub const MENU_SETTINGS_HELP: &str = "The output device, exclusive mode, what each view shows, and updates";
 pub const MENU_CHECK_UPDATES: &str = "Check for &updates\u{2026}";
 pub const MENU_CHECK_UPDATES_HELP: &str = "Look for a newer Tidality and offer to install it";
 pub const MENU_EXIT_HELP: &str = "Stop playback and close Tidality";
@@ -558,6 +558,9 @@ pub const DEFAULT_DEVICE: &str = "System default";
 pub const SETTINGS_EXCLUSIVE: &str = "&Exclusive mode: bit-perfect at full volume, but every other program on this device, \
      a screen reader too, goes silent while a track plays";
 pub const SETTINGS_OUTPUT_APPLIES: &str = "Output changes take effect from the next track.";
+pub const SETTINGS_QUEUE_IN_MAIN: &str = "Show the &queue with the search and results";
+pub const SETTINGS_QUEUE_IN_PLAYER: &str = "Show the queue in the &player view";
+pub const SETTINGS_SEARCH_IN_PLAYER: &str = "Show the &search and results in the player view";
 pub const SETTINGS_CHECK_UPDATES: &str = "Check for &updates at startup";
 pub const SETTINGS_CHANNEL: &str = "Update &channel:";
 pub const OK: &str = "OK";
@@ -698,6 +701,7 @@ pub const PAUSED: &str = "Paused.";
 pub const RESUMED: &str = "Playing.";
 pub const STOPPED: &str = "Stopped.";
 pub const NOTHING_PLAYING_SPOKEN: &str = "Nothing is playing.";
+pub const QUEUE_HIDDEN: &str = "The queue is hidden in both views. Settings can show it.";
 
 pub fn finished(t: &TrackItem) -> String {
     format!("Finished {}. That was the end of the queue.", t.title)

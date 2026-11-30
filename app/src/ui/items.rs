@@ -217,7 +217,7 @@ pub(super) fn focused_item(ui: &Ui, st: &State) -> Option<Item> {
         return queued_item(ui, st);
     }
     // The player view's other controls stand for the track playing.
-    if st.player {
+    if st.player && !super::lists_focused(ui) {
         let entry = st.queue.current?;
         let row = st.queue.rows.iter().find(|r| r.id == entry)?;
         return Some(Item::Queued { entry, track: row.track.clone() });
@@ -460,7 +460,7 @@ fn go_to_collection(ui: &Ui, state: &Rc<RefCell<State>>, reload: bool) {
     }
     let loading = st.collection_loading.contains(&kind);
     fill_list(ui, &mut st);
-    super::leave_player(ui, &mut st, Some(&ui.results));
+    super::show_lists(ui, &mut st, &ui.results);
     drop(st);
     ui.results.set_focus();
     if loading {
