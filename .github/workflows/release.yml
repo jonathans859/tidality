@@ -81,14 +81,17 @@ jobs:
         run: cargo xtask package
       # The app must know its commit, or the development channel offers it itself forever; and
       # nothing goes out that the app's own key wouldn't accept.
-      - name: Check the build
+      - name: Check the commit
         shell: bash
+        run: grep -qa "$GITHUB_SHA" target/release/tidality.exe || { echo "::error::tidality.exe doesn't carry commit $GITHUB_SHA"; exit 1; }
+      # In PowerShell: under bash, Git's /usr/bin/link comes before MSVC's link.exe on PATH.
+      - name: Check the signatures
         run: |
-          set -euo pipefail
-          grep -qa "$GITHUB_SHA" target/release/tidality.exe || { echo "::error::tidality.exe doesn't carry commit $GITHUB_SHA"; exit 1; }
-          for f in tidality.zip tidality_setup.exe; do
-            RELEASE_FILE="$PWD/target/dist/$f" cargo test --release -p tidality release_signature -- --ignored
-          done
+          foreach ($f in 'tidality.zip', 'tidality_setup.exe') {
+            $env:RELEASE_FILE = "$PWD\target\dist\$f"
+            cargo test --release -p tidality release_signature -- --ignored
+            if ($LASTEXITCODE -ne 0) { exit 1 }
+          }
       - uses: actions/upload-artifact@v7
         with:
           name: tidality-windows
