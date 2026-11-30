@@ -210,9 +210,14 @@ fn queued_item(ui: &Ui, st: &State) -> Option<Item> {
     Some(Item::Queued { entry, track: row.track.clone() })
 }
 
-/// What a command applies to: the queue's selection while the queue has the focus, the
-/// results list's otherwise.
+/// What a command applies to: the track playing in the player view, the queue's selection
+/// while the queue has the focus, the results list's otherwise.
 pub(super) fn focused_item(ui: &Ui, st: &State) -> Option<Item> {
+    if st.player {
+        let entry = st.queue.current?;
+        let row = st.queue.rows.iter().find(|r| r.id == entry)?;
+        return Some(Item::Queued { entry, track: row.track.clone() });
+    }
     if ui.queue.has_focus() { queued_item(ui, st) } else { listed_item(ui, st) }
 }
 
@@ -451,6 +456,7 @@ fn go_to_collection(ui: &Ui, state: &Rc<RefCell<State>>, reload: bool) {
     }
     let loading = st.collection_loading.contains(&kind);
     fill_list(ui, &mut st);
+    super::leave_player(ui, &mut st, Some(&ui.results));
     drop(st);
     ui.results.set_focus();
     if loading {

@@ -202,6 +202,52 @@ struct Ui {
     queue: &'static QuietList<u64>,
     now_label: StaticText,
     now: TextCtrl,
+
+    previous: Button,
+    play: Button,
+    stop: Button,
+    next: Button,
+    shuffle: CheckBox,
+    repeat_label: StaticText,
+    repeat: Choice,
+    volume_label: StaticText,
+    volume: Slider,
+}
+
+/// Where the focus was in the main view, to go back to from the player view.
+#[derive(Clone, Copy)]
+enum MainFocus {
+    Search,
+    Kind,
+    Results,
+    Queue,
+    Now,
+}
+
+impl MainFocus {
+    fn of(ui: &Ui) -> Self {
+        if ui.search.has_focus() {
+            Self::Search
+        } else if ui.kind.has_focus() {
+            Self::Kind
+        } else if ui.queue.has_focus() {
+            Self::Queue
+        } else if ui.now.has_focus() {
+            Self::Now
+        } else {
+            Self::Results
+        }
+    }
+
+    fn widget(self, ui: &Ui) -> &dyn WxWidget {
+        match self {
+            Self::Search => &ui.search,
+            Self::Kind => &ui.kind,
+            Self::Results => &ui.results,
+            Self::Queue => ui.queue,
+            Self::Now => &ui.now,
+        }
+    }
 }
 
 struct State {
@@ -212,6 +258,10 @@ struct State {
     hotkeys: Option<GlobalHotkeys>,
     media: Option<Media>,
     view: View,
+    /// The main view shows the player's controls instead of the lists.
+    player: bool,
+    /// Where the focus goes back to when the lists come back.
+    player_return: MainFocus,
     login: Login,
     results: Option<SearchResults>,
     /// Which kind of search result is shown.
@@ -343,6 +393,8 @@ fn build(
         hotkeys: None,
         media,
         view: View::Starting,
+        player: false,
+        player_return: MainFocus::Results,
         login: Login::Idle,
         results: None,
         kind: Kind::Tracks,
@@ -477,6 +529,8 @@ fn menu_bar(keymap: &Keymap) -> MenuBar {
     queue.append(ID_CLEAR_QUEUE, s::MENU_CLEAR_QUEUE, s::MENU_CLEAR_QUEUE_HELP, ItemKind::Normal);
 
     let view = Menu::builder().build();
+    add(&view, Action::PlayerView, ItemKind::Normal);
+    view.append_separator();
     add(&view, Action::GoToCollection, ItemKind::Normal);
     add(&view, Action::RefreshCollection, ItemKind::Normal);
     add(&view, Action::GoToHome, ItemKind::Normal);
@@ -503,14 +557,59 @@ fn menu_bar(keymap: &Keymap) -> MenuBar {
         .build()
 }
 
-/// Puts the keymap's shortcuts (and the Repeat setting) into the menu items.
+/// Puts the keymap's shortcuts (and the Repeat setting) into the menu items, and the queue's
+/// settings into the player view.
 fn relabel_menus(ui: &Ui, st: &State) {
+    sync_player(ui, st);
     let Some(bar) = ui.frame.get_menu_bar() else { return };
     for a in Action::ALL {
         let base = if a == Action::Repeat { s::repeat_menu_label(st.queue.repeat) } else { a.menu_label() };
         wx_utils::set_menu_item_label(&bar, action_id(a), base, &st.keymap.menu_shortcut(a));
     }
     bar.check_item(action_id(Action::Shuffle), st.queue.shuffle);
+}
+
+/// Brings the player view's controls in line with the state. Setting a control's value
+/// sends no event, so this can't loop.
+fn sync_player(ui: &Ui, st: &State) {
+    let playing = st.now.is_some() && !st.paused;
+    let label = if playing { s::PLAYER_PAUSE } else { s::PLAYER_PLAY };
+    if ui.play.get_label() != label {
+        ui.play.set_label(label);
+    }
+    if ui.shuffle.get_value() != st.queue.shuffle {
+        ui.shuffle.set_value(st.queue.shuffle);
+    }
+    let repeat = match st.queue.repeat {
+        Repeat::Off => 0,
+        Repeat::All => 1,
+        Repeat::One => 2,
+    };
+    if ui.repeat.get_selection() != Some(repeat) {
+        ui.repeat.set_selection(repeat);
+    }
+    let volume = (st.volume * 100.0).round() as i32;
+    if ui.volume.value() != volume {
+        ui.volume.set_value(volume);
+    }
+}
+
+/// Shows the player view, with the focus on Play/Pause.
+fn enter_player(ui: &Ui, st: &mut State) {
+    st.player_return = MainFocus::of(ui);
+    st.player = true;
+    apply_view_focusing(ui, st, Some(&ui.play));
+}
+
+/// Shows the lists again, if the player view is up, with the focus on `focus`, or where it
+/// was before.
+fn leave_player(ui: &Ui, st: &mut State, focus: Option<&dyn WxWidget>) {
+    if !st.player {
+        return;
+    }
+    st.player = false;
+    let focus = focus.unwrap_or_else(|| st.player_return.widget(ui));
+    apply_view_focusing(ui, st, Some(focus));
 }
 
 /// Builds every control. Each label comes right before its control, so screen readers
@@ -572,6 +671,29 @@ fn build_controls(frame: Frame) -> Ui {
     now.change_value(s::NOTHING_PLAYING);
     sizer.add(&now, 0, SizerFlag::All | SizerFlag::Expand, PAD);
 
+    // Player view, below Now playing, which it shares with the main view.
+    let buttons = BoxSizer::builder(Orientation::Horizontal).build();
+    let transport = |text: &str| {
+        let b = Button::builder(&panel).with_label(text).build();
+        buttons.add(&b, 0, SizerFlag::All, PAD);
+        b
+    };
+    let previous = transport(s::PLAYER_PREVIOUS);
+    let play = transport(s::PLAYER_PLAY);
+    let stop = transport(s::PLAYER_STOP);
+    let next = transport(s::PLAYER_NEXT);
+    sizer.add_sizer(&buttons, 0, SizerFlag::Left | SizerFlag::Right, PAD);
+    let shuffle = CheckBox::builder(&panel).with_label(s::PLAYER_SHUFFLE).build();
+    sizer.add(&shuffle, 0, SizerFlag::All, PAD);
+    let repeat_label = label(s::PLAYER_REPEAT_LABEL);
+    let repeat = Choice::builder(&panel).with_choices(s::PLAYER_REPEATS.iter().map(|r| (*r).to_owned()).collect()).build();
+    repeat.set_selection(0);
+    sizer.add(&repeat, 0, SizerFlag::All, PAD);
+    let volume_label = label(s::PLAYER_VOLUME_LABEL);
+    // Natural keys: Up and Right louder, as everywhere else; a trackbar does the opposite.
+    let volume = Slider::builder(&panel).with_value(50).with_min_value(0).with_max_value(100).with_natural_keys(true).build();
+    sizer.add(&volume, 0, SizerFlag::All | SizerFlag::Expand, PAD);
+
     // Shown in both views. Announcements go through it.
     let status = label("");
     live_region::set_live_region(&status);
@@ -607,18 +729,34 @@ fn build_controls(frame: Frame) -> Ui {
         queue,
         now_label,
         now,
+        previous,
+        play,
+        stop,
+        next,
+        shuffle,
+        repeat_label,
+        repeat,
+        volume_label,
+        volume,
     }
 }
 
-/// Shows the controls of the current view (and login step), moving the focus first if it
-/// is about to be hidden.
+/// Shows the controls of the current view (and login step).
 fn apply_view(ui: &Ui, st: &State) {
+    apply_view_focusing(ui, st, None);
+}
+
+/// Shows the controls of the current view, giving `focus` the focus between showing the
+/// new controls and hiding the old, so it never sits on a hidden one.
+fn apply_view_focusing(ui: &Ui, st: &State, focus: Option<&dyn WxWidget>) {
     let login = st.view == View::Login;
     let main = st.view == View::Main;
+    let lists = main && !st.player;
+    let player = main && st.player;
     let idle = login && st.login == Login::Idle;
     let link = login && matches!(st.login, Login::Browser | Login::Finishing | Login::Device);
     let paste = login && matches!(st.login, Login::Browser | Login::Finishing);
-    let pairs: [(&dyn WxWidget, bool); 23] = [
+    let pairs: [(&dyn WxWidget, bool); 32] = [
         (&ui.intro, idle),
         (&ui.login_browser, idle),
         (&ui.login_device, idle),
@@ -631,22 +769,34 @@ fn apply_view(ui: &Ui, st: &State) {
         (&ui.redirect, paste),
         (&ui.finish, paste),
         (&ui.cancel, link || (login && st.login == Login::Waiting)),
-        (&ui.search_label, main),
-        (&ui.search, main),
-        (&ui.kind_label, main),
-        (&ui.kind, main),
-        (&ui.results_label, main),
-        (&ui.results, main),
-        (&ui.queue_label, main),
-        (ui.queue, main),
+        (&ui.search_label, lists),
+        (&ui.search, lists),
+        (&ui.kind_label, lists),
+        (&ui.kind, lists),
+        (&ui.results_label, lists),
+        (&ui.results, lists),
+        (&ui.queue_label, lists),
+        (ui.queue, lists),
         (&ui.now_label, main),
         (&ui.now, main),
+        (&ui.previous, player),
+        (&ui.play, player),
+        (&ui.stop, player),
+        (&ui.next, player),
+        (&ui.shuffle, player),
+        (&ui.repeat_label, player),
+        (&ui.repeat, player),
+        (&ui.volume_label, player),
+        (&ui.volume, player),
         (&ui.status, true),
     ];
     for (w, shown) in pairs {
         if shown {
             w.show(true);
         }
+    }
+    if let Some(w) = focus {
+        w.set_focus();
     }
     for (w, shown) in pairs {
         if !shown {
@@ -941,6 +1091,19 @@ fn bind(ui: Ui, state: &Rc<RefCell<State>>) {
         // menu shortcuts and are left to the menu.
         let state = state.clone();
         ui.frame.on_char_hook(move |event| {
+            // Backspace leaves the player view, as it leaves a list. No control there edits.
+            if let WindowEventData::Keyboard(key) = &event
+                && key.get_key_code() == Some(WXK_BACK)
+                && !key.control_down()
+                && !key.alt_down()
+                && !key.shift_down()
+                && let Ok(mut st) = state.try_borrow_mut()
+                && st.player
+            {
+                key.event.skip(false);
+                leave_player(&ui, &mut st, None);
+                return;
+            }
             if let WindowEventData::Keyboard(key) = &event
                 && ui.results.has_focus()
                 && !key.control_down()
@@ -1016,6 +1179,52 @@ fn bind(ui: Ui, state: &Rc<RefCell<State>>) {
         let state = state.clone();
         ui.queue.on_space(move || toggle_pause(&ui, &state));
     }
+
+    // Player view. Each control says its own new state, so nothing is announced.
+    for (button, action) in [
+        (ui.previous, Action::Previous),
+        (ui.play, Action::PlayPause),
+        (ui.stop, Action::Stop),
+        (ui.next, Action::Next),
+    ] {
+        let state = state.clone();
+        button.on_click(move |_| act(&ui, &state, action));
+    }
+    {
+        let state = state.clone();
+        ui.shuffle.on_toggled(move |event| {
+            let on = event.is_checked();
+            let mut st = state.borrow_mut();
+            st.queue.shuffle = on;
+            st.send(Command::SetShuffle(on));
+            relabel_menus(&ui, &st);
+        });
+    }
+    {
+        let state = state.clone();
+        ui.repeat.on_selection_changed(move |_| {
+            let repeat = match ui.repeat.get_selection() {
+                Some(1) => Repeat::All,
+                Some(2) => Repeat::One,
+                _ => Repeat::Off,
+            };
+            let mut st = state.borrow_mut();
+            st.queue.repeat = repeat;
+            st.send(Command::SetRepeat(repeat));
+            relabel_menus(&ui, &st);
+        });
+    }
+    {
+        let state = state.clone();
+        ui.volume.on_slider(move |event| {
+            let v = event.get_value().clamp(0, 100) as f32 / 100.0;
+            let mut st = state.borrow_mut();
+            if (v - st.volume).abs() > 0.001 {
+                st.volume = v;
+                st.send(Command::SetVolume(v));
+            }
+        });
+    }
 }
 
 fn play_selected_entry(ui: &Ui, state: &Rc<RefCell<State>>) {
@@ -1026,7 +1235,7 @@ fn play_selected_entry(ui: &Ui, state: &Rc<RefCell<State>>) {
 
 /// Carries out a command from the menu, a system-wide hotkey or a media key.
 fn act(ui: &Ui, state: &Rc<RefCell<State>>, action: Action) {
-    if state.borrow().view != View::Main || items::act(ui, state, action) {
+    if state.borrow().view != View::Main || player_view_action(ui, state, action) || items::act(ui, state, action) {
         return;
     }
     match action {
@@ -1105,6 +1314,46 @@ fn act(ui: &Ui, state: &Rc<RefCell<State>>, action: Action) {
         | Action::GoToReleases
         | Action::Radio
         | Action::RefreshCollection => {}
+        // Handled in `player_view_action`.
+        Action::PlayerView => {}
+    }
+}
+
+/// The player view's part in an action: the toggle itself, Back, and the actions that go to
+/// a list, which show the lists first. True when that's all there was to do.
+fn player_view_action(ui: &Ui, state: &Rc<RefCell<State>>, action: Action) -> bool {
+    let mut st = state.borrow_mut();
+    match action {
+        Action::PlayerView => {
+            if st.player {
+                leave_player(ui, &mut st, None);
+            } else {
+                enter_player(ui, &mut st);
+            }
+            true
+        }
+        _ if !st.player => false,
+        Action::GoBack => {
+            leave_player(ui, &mut st, None);
+            true
+        }
+        Action::GoToQueue => {
+            // Chosen before the focus arrives, so the row is read once.
+            if let Some(id) = st.queue.current {
+                ui.queue.select(Some(&id));
+            }
+            leave_player(ui, &mut st, Some(ui.queue));
+            false
+        }
+        Action::GoToSearch => {
+            leave_player(ui, &mut st, Some(&ui.search));
+            false
+        }
+        Action::ShowTracks | Action::ShowAlbums | Action::ShowArtists | Action::ShowPlaylists => {
+            leave_player(ui, &mut st, Some(&ui.results));
+            false
+        }
+        _ => false,
     }
 }
 
@@ -1281,6 +1530,7 @@ fn handle(ui: &Ui, state: &Rc<RefCell<State>>, event: CoreEvent) {
         CoreEvent::LoggedOut => {
             let mut st = state.borrow_mut();
             st.view = View::Login;
+            st.player = false;
             st.login = Login::Idle;
             st.results = None;
             st.stack.truncate(1);
@@ -1326,6 +1576,7 @@ fn handle(ui: &Ui, state: &Rc<RefCell<State>>, event: CoreEvent) {
             let summary = s::opened(&container, tracks.len());
             st.stack.push(Place { screen: Screen::Container { container, tracks, positions }, selection: 0 });
             fill_list(ui, &mut st);
+            leave_player(ui, &mut st, Some(&ui.results));
             drop(st);
             ui.results.set_focus();
             say(ui, &summary, Some(Priority::Low));
@@ -1362,6 +1613,7 @@ fn handle(ui: &Ui, state: &Rc<RefCell<State>>, event: CoreEvent) {
             };
             st.stack.push(Place { screen, selection: 0 });
             fill_list(ui, &mut st);
+            leave_player(ui, &mut st, Some(&ui.results));
             drop(st);
             ui.results.set_focus();
             say(ui, &summary, Some(Priority::Low));
@@ -1400,6 +1652,7 @@ fn handle(ui: &Ui, state: &Rc<RefCell<State>>, event: CoreEvent) {
             st.exclusive_said = failed;
             st.now = Some(now);
             refresh_queue(ui, &st);
+            sync_player(ui, &st);
             drop(st);
             say(ui, &spoken, Some(Priority::Medium));
             if let Some(why) = exclusive_news {
@@ -1424,6 +1677,7 @@ fn handle(ui: &Ui, state: &Rc<RefCell<State>>, event: CoreEvent) {
                 m.paused(paused, None);
             }
             refresh_queue(ui, &st);
+            sync_player(ui, &st);
             drop(st);
             say(ui, if paused { s::PAUSED } else { s::RESUMED }, Some(Priority::High));
         }
@@ -1491,6 +1745,7 @@ fn end_track(ui: &Ui, state: &Rc<RefCell<State>>) {
     ui.now.change_value(s::NOTHING_PLAYING);
     ui.frame.set_title(&s::window_title(None));
     refresh_queue(ui, &st);
+    sync_player(ui, &st);
 }
 
 /// Redraws the queue's rows in place, for a change of playing state.
@@ -1838,8 +2093,10 @@ fn change_volume(ui: &Ui, state: &Rc<RefCell<State>>, step: i32, up: bool) {
     let v = next_volume(st.volume, step, up);
     st.volume = v;
     st.send(Command::SetVolume(v));
+    sync_player(ui, &st);
     drop(st);
-    say(ui, &s::volume(v), Some(Priority::Medium));
+    // On the slider, the screen reader says its new value itself.
+    say(ui, &s::volume(v), (!ui.volume.has_focus()).then_some(Priority::Medium));
 }
 
 /// The next whole step up or down: from 37% by 5, that's 40% or 35%. Whole percents,

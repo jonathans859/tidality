@@ -186,6 +186,19 @@ pub const QUEUE_NAME: &str = "Queue";
 pub const QUEUE_EMPTY: &str = "The queue is empty. Press Enter on a track to play it, or Shift+Enter to add it.";
 pub const NOW_PLAYING_LABEL: &str = "&Now playing:";
 pub const NOTHING_PLAYING: &str = "Nothing is playing.";
+
+// Player view. No mnemonic may share a letter with a menu (T, P, Q, V): in a panel, a
+// control's would win, and the menu could no longer be opened with Alt.
+pub const PLAYER_PREVIOUS: &str = "P&revious";
+pub const PLAYER_PLAY: &str = "Pl&ay";
+pub const PLAYER_PAUSE: &str = "P&ause";
+pub const PLAYER_STOP: &str = "&Stop";
+pub const PLAYER_NEXT: &str = "Ne&xt";
+pub const PLAYER_SHUFFLE: &str = "S&huffle";
+pub const PLAYER_REPEAT_LABEL: &str = "R&epeat:";
+/// In `Repeat` order: off, all, one.
+pub const PLAYER_REPEATS: [&str; 3] = ["Off", "The whole queue", "This track"];
+pub const PLAYER_VOLUME_LABEL: &str = "V&olume:";
 pub const READY: &str = "Ready.";
 pub const SEARCHING: &str = "Searching\u{2026}";
 pub const NOT_YET_SEARCHED: &str = "Type in the search field and press Enter.";

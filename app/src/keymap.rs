@@ -57,6 +57,7 @@ pub enum Action {
     GoToExplore,
     GoToReleases,
     Radio,
+    PlayerView,
 }
 
 /// Which tab of the dialog, and which keymap.
@@ -73,7 +74,7 @@ impl Scope {
 }
 
 impl Action {
-    pub const ALL: [Action; 35] = [
+    pub const ALL: [Action; 36] = [
         Action::PlayPause,
         Action::Stop,
         Action::Next,
@@ -109,6 +110,8 @@ impl Action {
         Action::GoToExplore,
         Action::GoToReleases,
         Action::Radio,
+        // Last: ids follow this order, so new ones go at the end.
+        Action::PlayerView,
     ];
 
     /// Those that can work from other programs: playback only.
@@ -165,6 +168,7 @@ impl Action {
             Action::GoToExplore => "go_to_explore",
             Action::GoToReleases => "go_to_releases",
             Action::Radio => "radio",
+            Action::PlayerView => "player_view",
         }
     }
 
@@ -211,6 +215,7 @@ impl Action {
             Action::GoToExplore => "E&xplore",
             Action::GoToReleases => "New &releases",
             Action::Radio => "Ra&dio",
+            Action::PlayerView => "Pla&yer view",
         }
     }
 
@@ -250,6 +255,7 @@ impl Action {
             Action::GoToExplore => "TIDAL's Explore page: genres, moods, decades, new music",
             Action::GoToReleases => "New albums and singles from the artists you follow",
             Action::Radio => "A mix of tracks like the selected track or artist",
+            Action::PlayerView => "Show the player's buttons instead of the lists, or the lists again",
         }
     }
 
@@ -307,6 +313,7 @@ impl Action {
                 Action::GoToExplore => "Ctrl+E",
                 Action::GoToReleases => "Ctrl+N",
                 Action::Radio => "Ctrl+Shift+M",
+                Action::PlayerView => "Ctrl+B",
             },
             // Ctrl+Alt+Shift: NVDA and JAWS use Ctrl+Alt+arrows for tables.
             Scope::Global => match self {
