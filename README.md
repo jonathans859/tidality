@@ -2,7 +2,7 @@
 
 A lightweight, screen-reader-accessible TIDAL desktop client for Windows and macOS, written in Rust.
 
-Status: **Phase 7 (folders, lyrics, biographies)**. The app logs in, opens on your collection, searches tracks, albums, artists and playlists, browses TIDAL's Home and Explore pages, artist pages, mixes and radio, opens tidal.com links, and plays through a queue at up to Hi-Res, gaplessly where the format allows. It edits your collection and playlists. Shortcuts can be changed, a few work from any program, and media keys work. It picks an output device, offers WASAPI exclusive mode on Windows, keeps its login in the system's credential store, comes as an installer, a portable zip and a macOS disk image, and updates itself. A player view has the queue, buttons for playback and a position slider, and lossless tracks are checked for padded bits, upsampling and lossy sources. Playlist folders can be made, renamed, filled and deleted, Add to playlist shows where a track is already, lyrics and artist biographies open as text, and the queue is kept across restarts.
+Status: **Phase 7 (folders, lyrics, biographies), plus lyrics search**. The app logs in, opens on your collection, searches tracks, albums, artists and playlists, finds tracks by a line of their lyrics, browses TIDAL's Home and Explore pages, artist pages, mixes and radio, opens tidal.com links, and plays through a queue at up to Hi-Res, gaplessly where the format allows. It edits your collection and playlists. Shortcuts can be changed, a few work from any program, and media keys work. It picks an output device, offers WASAPI exclusive mode on Windows, keeps its login in the system's credential store, comes as an installer, a portable zip and a macOS disk image, and updates itself. A player view has the queue, buttons for playback and a position slider, and lossless tracks are checked for padded bits, upsampling and lossy sources. Playlist folders can be made, renamed, filled and deleted, Add to playlist shows where a track is already, lyrics and artist biographies open as text, and the queue is kept across restarts.
 
 ## Downloading
 
@@ -78,9 +78,9 @@ The login's tokens go into Windows' Credential Manager or the macOS keychain, un
 
 | Key | Does |
 | --- | --- |
-| Enter in the search field | Search tracks, albums, artists and playlists at once, or open a pasted tidal.com link |
+| Enter in the search field | Search tracks, albums, artists and playlists at once, or open a pasted tidal.com link; with *Search by* set to *Lyrics*, find tracks by their words |
 | Down arrow in the search field | Go to the results |
-| Ctrl+1 to Ctrl+4 | Show tracks, albums, artists or playlists: of your collection, or of the search results |
+| Ctrl+1 to Ctrl+4 | Show tracks, albums, artists or playlists: of your collection, or of the search results (from lyrics matches, of your collection) |
 | Alt+Home | My collection: back to it from anywhere, onto the list |
 | F5 | Load the part of your collection shown again |
 | Ctrl+H | Home: TIDAL's page for you (mixes, recommendations, recently played) |
@@ -93,6 +93,7 @@ The login's tokens go into Windows' Credential Manager or the macOS keychain, un
 | Ctrl+Enter on a result | Play it next |
 | Backspace or Alt+Left | Back to the previous list, or from the player view to the lists |
 | Ctrl+F | Go to the search field |
+| Ctrl+Shift+F | Go to the search field, set to search by lyrics |
 | Ctrl+U | Go to the queue, on the current track |
 | Enter, Delete, Space in the queue | Play that track, take it out, pause or resume |
 | Ctrl+P | Pause or resume (with nothing playing, start the queue) |
@@ -129,6 +130,12 @@ Changes are saved to `shortcuts.json` beside the settings, as differences from t
 
 **Lyrics.** Ctrl+Y (*View, Lyrics*, or the context menu) opens the selected track's lyrics in a window of their own, where the arrow keys read them line by line and Escape closes it. In the player view it's the track playing, unless the queue has the focus. Where TIDAL only has lyrics timed for karaoke, the times are left out. A track TIDAL has none for says so.
 
+**Searching by lyrics.** TIDAL can't search lyrics, so Tidality asks [Genius](https://genius.com): set *Search by* (below the search field) to *Lyrics*, or press Ctrl+Shift+F, type a line you remember, and press Enter. "Searching lyrics…" is spoken; a second or two later the count ("3 matches.", or "No matches."), with the focus left where it was. The list reads "Title – Artist – Album, from Genius", best match first, and works like any track list: Enter plays from there, and the context menu has the rest. A new search replaces one still running.
+
+How it works: Genius' search gives the five songs it ranks highest for the words, as title and artist only; Tidality never reads or keeps lyrics from Genius. Each song is then looked up on TIDAL with a normal track search, and the closest track kept, comparing titles and artists without case, accents, punctuation, "feat." credits and notes such as "(2011 Remaster)" or "- Live". Live, karaoke, cover, tribute and remix recordings rank below the original unless the song is one, and a track that isn't close enough is left out rather than shown as a wrong match. The same track found twice is listed once. Searches are remembered until Tidality closes.
+
+What you type in a lyrics search is sent to Genius; *Settings* can turn that off, or lyrics search as a whole. Genius ranks by its own rules: for some lines its top five are covers, and then the original isn't among the matches. Its search is the one its web site uses, not a documented service, so it may change without notice.
+
 Tidality doesn't ask TIDAL whether every search result is in your collection, so a result offers *Add to my collection* until a collection list has shown it there. Adding something twice does no harm. Your own playlists are always in your collection. **Add to playlist** (Ctrl+Shift+P) lists your playlists, marking those that have the track already ("has this track", or for an album "has 3 of these tracks"). *Remove it from this playlist* (or Delete on the row) takes it out of the selected one without leaving the dialog. Adding a track that's there already asks first; for an album or playlist, it offers to add only the tracks that aren't there. To know, Tidality reads your playlists' tracks the first time, and again only for a playlist that has changed since.
 
 **Home, Explore and artists.** Ctrl+H and Ctrl+E open TIDAL's pages over your collection, in place of whatever was shown; Backspace goes back to the collection. A page lists its sections, such as "Custom mixes" or "Albums you'll enjoy", with how many items each has; Enter opens one. A section that holds several kinds of item says the kind before each. A section TIDAL shows only part of ends in *Show all…*, which loads the whole list. Enter on an artist, or *Go to artist*, opens the artist's page. It starts with *Biography* when TIDAL has one, which opens it as text like the lyrics, then the top tracks, albums, EPs and singles, playlists, appearances, and *Fans Also Like*, artists like this one. Videos aren't listed. Each page is loaded when you open it, with one request.
@@ -145,6 +152,7 @@ Home's sections have no *Show all…* yet: TIDAL serves those lists from an API 
 - *Exclusive mode* (Windows only): Tidality takes the device for itself while a track plays, so the sound reaches it bit-perfect at the track's own rate and bit depth, without Windows' mixer. Everything else on that device goes silent meanwhile, **your screen reader too**, so choose a device your screen reader doesn't speak on, or leave it off. Pausing lets the device go, so a pause is enough to hear the screen reader again. Bit-perfect needs Tidality's volume at 100%. When the device won't do it (another program has it exclusively, its properties forbid it, or it can't play the track's format), Tidality says why once and plays in shared mode. *Now playing* shows "exclusive mode, 24-bit" while it's on.
 - Output changes take effect from the next track.
 - *Show the queue with the search and results* and *Show the queue in the player view*: where the queue is, both by default. With the queue hidden where you are, Ctrl+U goes to the view that has it.
+- *Offer searching by lyrics* and *Look lyrics up online at Genius*: both on by default. With the first off, *Search by* goes away. With the second off, lyrics searches have nothing to ask yet, and say so.
 - *Check for updates at startup* and *Update channel*: see *Downloading*.
 
 **The queue** sits between the results and *Now playing* (*Settings* can hide it there). Its current track starts with "Playing:", "Paused:" or "Stopped:". Rows change without being read out again; track changes are spoken. When the next track has the same sample rate and channels, it is lined up 20 seconds before the end and follows without a gap; otherwise there is a short break while the output reopens. The queue is kept when Tidality closes, in `queue.json` beside the settings: it comes back as it was, stopped, and Ctrl+P carries on with the current track where you left it (from the start when that was within 5 seconds of either end). *Queue, Clear the queue* empties it, except for a track that is playing.
@@ -184,7 +192,7 @@ The binary is `target/release/tidality-spike`. Run it with no arguments for the 
 5. `tidality-spike page explore`, `page home`, `page artist <id>`, `radio track <id>` and `link "<tidal.com link>"` show what the discovery code reads, without changing anything.
 6. `tidality-spike inspect HI_RES_LOSSLESS <id> <id>…` runs the quality check on each track, silently, decoding only as far as it needs.
 7. `tidality-spike play <id> HI_RES_LOSSLESS --volume 0.2 --script "10:fwd=30,20:back=5,30:seek=120,40:stop"` plays the track with scripted seeks, reporting position, seek times and underruns.
-8. `tidality-spike lyrics <id>` prints a track's lyrics as the app shows them. `tidality-spike get <path> [--v2|--open] [key=value …]` prints what any API path returns, as JSON. Both only read.
+8. `tidality-spike lyrics <id>` prints a track's lyrics as the app shows them. `tidality-spike lyrics-search "<words>"` finds tracks by their lyrics as the app does, with each match's score. `tidality-spike get <path> [--v2|--open] [key=value …]` prints what any API path returns, as JSON. Both only read.
 9. `folder-make <name>`, `folder-remove <id>` and `folder-test` **change your account**: they make an empty playlist folder (and remove it), for testing. `folder-test` makes its own playlist and folder, moves, renames and deletes them, and removes both. `playlist-make <name> [track ids]` and `playlist-delete <uuid>` make and delete a playlist for a probe.
 
 The spike keeps the login, tokens included, as a plain file in the config folder. The app moves the tokens into the system credential store the first time it starts with that folder.
