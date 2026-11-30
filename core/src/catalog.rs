@@ -13,8 +13,10 @@ pub struct TrackItem {
     /// "Live", "2011 Remaster" and the like.
     pub version: Option<String>,
     /// Every credited main artist, in TIDAL's order.
-    pub artists: Vec<String>,
+    pub artists: Vec<ArtistItem>,
     pub album: Option<String>,
+    /// For "Go to album".
+    pub album_id: Option<u64>,
     pub duration_secs: u64,
     /// Position on its album, when listed from one.
     pub track_number: Option<u32>,
@@ -31,7 +33,7 @@ pub struct AlbumItem {
     pub id: u64,
     pub title: String,
     pub version: Option<String>,
-    pub artists: Vec<String>,
+    pub artists: Vec<ArtistItem>,
     /// Year of release, from the release date.
     pub year: Option<String>,
     pub track_count: Option<u32>,
@@ -50,6 +52,8 @@ pub struct PlaylistItem {
     pub uuid: String,
     pub title: String,
     pub track_count: Option<u32>,
+    /// The logged-in user made it, so tracks can be added and removed.
+    pub owned: bool,
 }
 
 /// One search, every kind at once, so switching between them needs no new request.
@@ -69,6 +73,75 @@ pub enum Container {
     /// An artist's top tracks.
     Artist(ArtistItem),
     Playlist(PlaylistItem),
+}
+
+impl TrackItem {
+    /// The album it's on, as far as the track knows it, to open.
+    pub fn album_item(&self) -> Option<AlbumItem> {
+        Some(AlbumItem {
+            id: self.album_id?,
+            title: self.album.clone()?,
+            version: None,
+            artists: self.artists.clone(),
+            year: None,
+            track_count: None,
+            hires: self.hires,
+            explicit: self.explicit,
+        })
+    }
+}
+
+/// Which part of the collection ("My Collection" in TIDAL's apps).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CollectionKind {
+    Tracks,
+    Albums,
+    Artists,
+    Playlists,
+}
+
+/// A list of one kind of item.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Listing {
+    Tracks(Vec<TrackItem>),
+    Albums(Vec<AlbumItem>),
+    Artists(Vec<ArtistItem>),
+    Playlists(Vec<PlaylistItem>),
+}
+
+impl Listing {
+    pub fn len(&self) -> usize {
+        match self {
+            Listing::Tracks(v) => v.len(),
+            Listing::Albums(v) => v.len(),
+            Listing::Artists(v) => v.len(),
+            Listing::Playlists(v) => v.len(),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+/// Something that can be in the collection.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum Favorite {
+    Track(u64),
+    Album(u64),
+    Artist(u64),
+    Playlist(String),
+}
+
+impl Favorite {
+    pub fn kind(&self) -> CollectionKind {
+        match self {
+            Favorite::Track(_) => CollectionKind::Tracks,
+            Favorite::Album(_) => CollectionKind::Albums,
+            Favorite::Artist(_) => CollectionKind::Artists,
+            Favorite::Playlist(_) => CollectionKind::Playlists,
+        }
+    }
 }
 
 pub(crate) fn has_hires(tags: Option<&[String]>) -> bool {

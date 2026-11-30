@@ -68,7 +68,7 @@ pub struct PlaybackInfo {
 
 /// A logged-in (or logging-in) TIDAL session.
 pub struct Session {
-    client: TidalClient,
+    pub(crate) client: TidalClient,
 }
 
 fn apply_credentials(auth: &mut TidalAuth, creds: &Credentials) {
@@ -158,6 +158,11 @@ impl Session {
 
     pub fn username(&self) -> Option<&str> {
         self.client.user_info.as_ref().map(|u| u.username.as_str())
+    }
+
+    /// The logged-in user's id, once the user has been loaded.
+    pub(crate) fn user_id(&self) -> Option<u64> {
+        self.client.user_info.as_ref().map(|u| u.user_id)
     }
 
     /// Refreshes the access token if it expires soon, then reloads the user
@@ -286,8 +291,11 @@ impl Session {
             })
             .await?;
         let names = |a: &[tidlers::client::models::search::SearchArtistSummary]| {
-            a.iter().filter_map(|a| a.name.clone()).collect::<Vec<_>>()
+            a.iter()
+                .filter_map(|a| Some(ArtistItem { id: a.id.unwrap_or(0), name: a.name.clone()? }))
+                .collect::<Vec<_>>()
         };
+        let me = self.user_id();
         Ok(SearchResults {
             query: query.to_string(),
             tracks: r
@@ -298,6 +306,7 @@ impl Session {
                 .map(|t| TrackItem {
                     id: t.id,
                     artists: names(&t.artists),
+                    album_id: t.album.as_ref().map(|a| a.id),
                     album: t.album.map(|a| a.title),
                     hires: catalog::has_hires(t.media_metadata.as_ref().map(|m| m.tags.as_slice())),
                     title: t.title,
@@ -338,6 +347,7 @@ impl Session {
                 .unwrap_or_default()
                 .into_iter()
                 .map(|p| PlaylistItem {
+                    owned: me.is_some() && p.user_id == me,
                     uuid: p.uuid,
                     title: p.title,
                     track_count: p.number_of_tracks,
@@ -349,7 +359,14 @@ impl Session {
     /// The tracks a container opens to: an album's, a playlist's (videos left out), or an
     /// artist's top tracks.
     pub async fn container_tracks(&self, container: &Container) -> Result<Vec<TrackItem>, TidalError> {
+        Ok(self.container_tracks_at(container).await?.0)
+    }
+
+    /// As [`Session::container_tracks`], with each track's position in the container:
+    /// a playlist's videos count in it, though they aren't listed.
+    pub async fn container_tracks_at(&self, container: &Container) -> Result<(Vec<TrackItem>, Vec<usize>), TidalError> {
         let mut out = Vec::new();
+        let mut positions = Vec::new();
         match container {
             Container::Album(album) => {
                 let mut offset = 0;
@@ -371,10 +388,12 @@ impl Session {
                         .get_playlist_items(playlist.uuid.as_str(), Some(PAGE), Some(offset), None, None)
                         .await?;
                     let got = page.items.len() as u32;
-                    out.extend(page.items.into_iter().filter_map(|i| match i.item {
-                        PlaylistMedia::Track(t) => Some(track_item(t)),
-                        PlaylistMedia::Video(_) => None,
-                    }));
+                    for (i, item) in page.items.into_iter().enumerate() {
+                        if let PlaylistMedia::Track(t) = item.item {
+                            positions.push(offset as usize + i);
+                            out.push(track_item(t));
+                        }
+                    }
                     offset += got;
                     if got == 0 || u64::from(offset) >= page.total_number_of_items || offset >= MAX_LISTING {
                         break;
@@ -386,18 +405,22 @@ impl Session {
                 out.extend(page.items.into_iter().map(track_item));
             }
         }
-        Ok(out)
+        if positions.len() != out.len() {
+            positions = (0..out.len()).collect();
+        }
+        Ok((out, positions))
     }
 }
 
-fn track_item(t: Track) -> TrackItem {
-    let mut artists: Vec<String> = t.artists.iter().map(|a| a.name.clone()).collect();
+pub(crate) fn track_item(t: Track) -> TrackItem {
+    let mut artists: Vec<ArtistItem> = t.artists.iter().map(|a| ArtistItem { id: a.id, name: a.name.clone() }).collect();
     if artists.is_empty() {
-        artists.push(t.artist.name.clone());
+        artists.push(ArtistItem { id: t.artist.id, name: t.artist.name.clone() });
     }
     TrackItem {
         id: t.id,
         artists,
+        album_id: t.album.as_ref().and_then(|a| u64::try_from(a.id).ok()),
         album: t.album.map(|a| a.title),
         hires: catalog::has_hires(t.media_metadata.as_ref().map(|m| m.tags.as_slice())),
         title: t.title,

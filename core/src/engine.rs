@@ -21,7 +21,7 @@ use tidality_player::queue::{Queue, Repeat};
 use tidality_player::{Manifest, Playback, Source};
 use tokio::sync::{RwLock, Semaphore, mpsc};
 
-use crate::catalog::{Container, SearchResults, TrackItem};
+use crate::catalog::{CollectionKind, Container, Favorite, Listing, PlaylistItem, SearchResults, TrackItem};
 use crate::settings::Settings;
 use crate::{Credentials, LoginKind, Quality, Session};
 
@@ -67,6 +67,23 @@ pub enum Command {
     AddToQueue { tracks: Vec<TrackItem>, next: bool },
     /// Fetches a container's tracks and adds them, as [`Command::AddToQueue`].
     AddContainerToQueue { container: Container, next: bool },
+    /// Fetches a container's tracks, makes them the queue and plays the first.
+    PlayContainer(Container),
+    /// Lists part of the collection. Answered by [`Event::CollectionOpened`].
+    OpenCollection { request: u64, kind: CollectionKind },
+    /// Adds to or removes from the collection. Answered by [`Event::FavoriteSet`].
+    SetFavorite { item: Favorite, on: bool },
+    /// Lists the user's own playlists. Answered by [`Event::OwnPlaylists`].
+    ListOwnPlaylists,
+    /// Adds tracks to the end of one of the user's playlists. Answered by
+    /// [`Event::AddedToPlaylist`].
+    AddToPlaylist { playlist: PlaylistItem, tracks: TrackSource },
+    /// Makes a private playlist, then adds `tracks` to it if given. Answered by
+    /// [`Event::PlaylistCreated`].
+    CreatePlaylist { title: String, tracks: Option<TrackSource> },
+    /// Removes the track at `index` (as listed) from one of the user's playlists.
+    /// Answered by [`Event::RemovedFromPlaylist`].
+    RemoveFromPlaylist { playlist: PlaylistItem, index: usize, track: TrackItem },
     /// Plays the queue entry with this id.
     PlayEntry(u64),
     RemoveEntry(u64),
@@ -89,6 +106,13 @@ pub enum Command {
     SetVolume(f32),
     /// Answered by [`Event::Position`].
     QueryPosition,
+}
+
+/// Tracks to add somewhere: given, or a container's, fetched first.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TrackSource {
+    Tracks(Vec<TrackItem>),
+    Container(Container),
 }
 
 /// The logged-in account.
@@ -161,6 +185,10 @@ pub enum Failure {
     Session(String),
     Search(String),
     Open(String),
+    /// Changing the collection or a playlist failed.
+    Collection(String),
+    /// The playlist changed since it was listed, so nothing was removed.
+    PlaylistChanged { playlist: PlaylistItem },
     Play { track: TrackItem, reason: PlayFailure },
     /// The sound card or the stream failed while playing.
     Audio(String),
@@ -189,7 +217,16 @@ pub enum Event {
     LoggedIn(Account),
     LoggedOut,
     SearchDone { request: u64, results: SearchResults },
-    Opened { request: u64, container: Container, tracks: Vec<TrackItem> },
+    /// `positions[i]` is where `tracks[i]` sits in the container, for removing it from a
+    /// playlist.
+    Opened { request: u64, container: Container, tracks: Vec<TrackItem>, positions: Vec<usize> },
+    CollectionOpened { request: u64, kind: CollectionKind, listing: Listing },
+    FavoriteSet { item: Favorite, on: bool },
+    OwnPlaylists(Vec<PlaylistItem>),
+    /// `count` tracks went to the end of `playlist`, which now has `length`.
+    AddedToPlaylist { playlist: PlaylistItem, count: usize, length: u64 },
+    PlaylistCreated(PlaylistItem),
+    RemovedFromPlaylist { playlist: PlaylistItem, index: usize, track: TrackItem },
     /// A play request was accepted; sound follows with [`Event::Playing`].
     Loading(TrackItem),
     /// A track started to be heard, by request or by the queue moving on.
@@ -284,8 +321,9 @@ enum Msg {
     LoginDone(Box<Session>),
     /// A PKCE finish failed; the pending login comes back so another address can be tried.
     BrowserLoginFailed(Box<Session>, String),
-    /// A container's tracks, fetched for adding to the queue.
-    ContainerTracks { tracks: Vec<TrackItem>, next: bool },
+    /// A container's tracks, fetched for adding to the queue (`next: None`: to replace it
+    /// and play).
+    ContainerTracks { tracks: Vec<TrackItem>, next: Option<bool> },
     /// A track to play now (`preload: None`) or after the current one.
     Loaded { seq: u64, preload: Option<u64>, prepared: Prepared },
     LoadFailed { seq: u64, preload: Option<u64>, entry: u64, track: TrackItem, auto: bool, reason: PlayFailure },
@@ -393,7 +431,15 @@ async fn run(
                 core.pending_browser = Some(*session);
                 core.shared.fail(Failure::Login(e));
             }
-            Msg::ContainerTracks { tracks, next } => core.add(tracks, next),
+            Msg::ContainerTracks { tracks, next: Some(next) } => core.add(tracks, next),
+            Msg::ContainerTracks { tracks, next: None } => {
+                if let Some(id) = core.queue.replace(tracks, 0) {
+                    core.skipped = 0;
+                    core.play_entry(id, false);
+                } else {
+                    core.emit_queue();
+                }
+            }
             Msg::Loaded { seq, preload, prepared } => core.loaded(seq, preload, prepared),
             Msg::LoadFailed { seq, preload, entry, track, auto, reason } => {
                 core.load_failed(seq, preload, entry, track, auto, reason);
@@ -528,8 +574,14 @@ impl Core {
                 let Some(session) = self.session.clone() else { return };
                 let shared = self.shared.clone();
                 tokio::spawn(async move {
-                    match container_tracks(&shared, &session, &container).await {
-                        Ok(tracks) => shared.emit(Event::Opened { request, container, tracks }),
+                    let result = async {
+                        let s = fresh(&shared, &session).await?;
+                        let _permit = shared.throttle.acquire().await;
+                        s.container_tracks_at(&container).await.map_err(|e| e.to_string())
+                    }
+                    .await;
+                    match result {
+                        Ok((tracks, positions)) => shared.emit(Event::Opened { request, container, tracks, positions }),
                         Err(e) => shared.fail(Failure::Open(e)),
                     }
                 });
@@ -549,9 +601,112 @@ impl Core {
                 tokio::spawn(async move {
                     match container_tracks(&shared, &session, &container).await {
                         Ok(tracks) => {
-                            let _ = shared.tx.send(Msg::ContainerTracks { tracks, next });
+                            let _ = shared.tx.send(Msg::ContainerTracks { tracks, next: Some(next) });
                         }
                         Err(e) => shared.fail(Failure::Open(e)),
+                    }
+                });
+            }
+            Command::PlayContainer(container) => {
+                let Some(session) = self.session.clone() else { return };
+                let shared = self.shared.clone();
+                tokio::spawn(async move {
+                    match container_tracks(&shared, &session, &container).await {
+                        Ok(tracks) => {
+                            let _ = shared.tx.send(Msg::ContainerTracks { tracks, next: None });
+                        }
+                        Err(e) => shared.fail(Failure::Open(e)),
+                    }
+                });
+            }
+            Command::OpenCollection { request, kind } => {
+                let Some(session) = self.session.clone() else { return };
+                let shared = self.shared.clone();
+                tokio::spawn(async move {
+                    let result = async {
+                        let s = fresh(&shared, &session).await?;
+                        let _permit = shared.throttle.acquire().await;
+                        s.collection(kind).await.map_err(|e| e.to_string())
+                    }
+                    .await;
+                    match result {
+                        Ok(listing) => shared.emit(Event::CollectionOpened { request, kind, listing }),
+                        Err(e) => shared.fail(Failure::Open(e)),
+                    }
+                });
+            }
+            Command::SetFavorite { item, on } => {
+                let Some(session) = self.session.clone() else { return };
+                let shared = self.shared.clone();
+                tokio::spawn(async move {
+                    let result = async {
+                        let s = fresh(&shared, &session).await?;
+                        let _permit = shared.throttle.acquire().await;
+                        s.set_favorite(&item, on).await.map_err(|e| e.to_string())
+                    }
+                    .await;
+                    match result {
+                        Ok(()) => shared.emit(Event::FavoriteSet { item, on }),
+                        Err(e) => shared.fail(Failure::Collection(e)),
+                    }
+                });
+            }
+            Command::ListOwnPlaylists => {
+                let Some(session) = self.session.clone() else { return };
+                let shared = self.shared.clone();
+                tokio::spawn(async move {
+                    let result = async {
+                        let s = fresh(&shared, &session).await?;
+                        let _permit = shared.throttle.acquire().await;
+                        s.own_playlists().await.map_err(|e| e.to_string())
+                    }
+                    .await;
+                    match result {
+                        Ok(playlists) => shared.emit(Event::OwnPlaylists(playlists)),
+                        Err(e) => shared.fail(Failure::Open(e)),
+                    }
+                });
+            }
+            Command::AddToPlaylist { playlist, tracks } => {
+                let Some(session) = self.session.clone() else { return };
+                let shared = self.shared.clone();
+                tokio::spawn(async move { add_to_playlist(&shared, &session, playlist, tracks).await });
+            }
+            Command::CreatePlaylist { title, tracks } => {
+                let Some(session) = self.session.clone() else { return };
+                let shared = self.shared.clone();
+                tokio::spawn(async move {
+                    let result = async {
+                        let s = fresh(&shared, &session).await?;
+                        let _permit = shared.throttle.acquire().await;
+                        s.create_playlist(&title).await.map_err(|e| e.to_string())
+                    }
+                    .await;
+                    match result {
+                        Ok(playlist) => {
+                            shared.emit(Event::PlaylistCreated(playlist.clone()));
+                            if let Some(tracks) = tracks {
+                                add_to_playlist(&shared, &session, playlist, tracks).await;
+                            }
+                        }
+                        Err(e) => shared.fail(Failure::Collection(e)),
+                    }
+                });
+            }
+            Command::RemoveFromPlaylist { playlist, index, track } => {
+                let Some(session) = self.session.clone() else { return };
+                let shared = self.shared.clone();
+                tokio::spawn(async move {
+                    let result = async {
+                        let s = fresh(&shared, &session).await?;
+                        let _permit = shared.throttle.acquire().await;
+                        s.remove_from_playlist(&playlist.uuid, index as u64, track.id).await.map_err(|e| e.to_string())
+                    }
+                    .await;
+                    match result {
+                        Ok(true) => shared.emit(Event::RemovedFromPlaylist { playlist, index, track }),
+                        Ok(false) => shared.fail(Failure::PlaylistChanged { playlist }),
+                        Err(e) => shared.fail(Failure::Collection(e)),
                     }
                 });
             }
@@ -827,6 +982,31 @@ impl Core {
 }
 
 /// Refreshes the access token if it's about to run out, and saves the session if it did.
+/// Fetches the tracks if they're a container's, then adds them to the playlist's end.
+async fn add_to_playlist(shared: &Shared, session: &RwLock<Session>, playlist: PlaylistItem, tracks: TrackSource) {
+    let tracks = match tracks {
+        TrackSource::Tracks(t) => t,
+        TrackSource::Container(c) => match container_tracks(shared, session, &c).await {
+            Ok(t) => t,
+            Err(e) => return shared.fail(Failure::Open(e)),
+        },
+    };
+    let ids: Vec<u64> = tracks.iter().map(|t| t.id).collect();
+    if ids.is_empty() {
+        return;
+    }
+    let result = async {
+        let s = fresh(shared, session).await?;
+        let _permit = shared.throttle.acquire().await;
+        s.add_to_playlist(&playlist.uuid, &ids).await.map_err(|e| e.to_string())
+    }
+    .await;
+    match result {
+        Ok(length) => shared.emit(Event::AddedToPlaylist { playlist, count: ids.len(), length }),
+        Err(e) => shared.fail(Failure::Collection(e)),
+    }
+}
+
 async fn fresh<'a>(
     shared: &Shared,
     session: &'a RwLock<Session>,
