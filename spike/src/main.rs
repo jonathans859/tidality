@@ -26,6 +26,9 @@ tidality-spike <command>
   login-pkce-finish <url>      PKCE login, step 2: paste the URL the browser ended on.
   whoami [--session S]         Refresh the token, show user and subscription.
   search <query> [--session S]  List matching tracks with their tiers.
+  collection [--session S]     Count the collection's tracks, albums, artists, playlists.
+  write-test [--session S]     CHANGES THE ACCOUNT: favorites a track and takes it out,
+                               makes a playlist "Tidality test", edits and deletes it.
   resolve <track-id> [--session S] [--dump DIR]
                                Request all four tiers and report what TIDAL returns.
   play <track-id> <tier> [--session S] [--volume V] [--script SCRIPT] [--seconds N]
@@ -184,6 +187,91 @@ async fn main() -> Result<()> {
             save_private(&session_path(LoginKind::Pkce)?, &session.to_json())?;
             let _ = std::fs::remove_file(&pending);
             println!("Logged in as {}.", session.username().unwrap_or("?"));
+        }
+        "write-test" => {
+            use tidality_core::{CollectionKind, Favorite, Listing};
+            let session = open_session(&args).await?;
+            let (a, b) = (77610138u64, 77610139u64);
+            let fav = Favorite::Track(a);
+            session.set_favorite(&fav, true).await?;
+            let listed = match session.collection(CollectionKind::Tracks).await? {
+                Listing::Tracks(t) => t.iter().any(|t| t.id == a),
+                _ => false,
+            };
+            println!("favorited: listed {listed}");
+            session.set_favorite(&fav, false).await?;
+            let listed = match session.collection(CollectionKind::Tracks).await? {
+                Listing::Tracks(t) => t.iter().any(|t| t.id == a),
+                _ => false,
+            };
+            println!("unfavorited: listed {listed}");
+
+            let made = session.create_playlist("Tidality test").await;
+            println!("created: {:?}", made.as_ref().map(|p| (&p.title, p.track_count)));
+            let uuid = match made {
+                Ok(p) => p.uuid,
+                Err(e) => {
+                    // It may exist though its reply didn't parse.
+                    let own = session.own_playlists().await?;
+                    println!("create failed ({e}); own playlists named so: {}", own.iter().filter(|p| p.title == "Tidality test").count());
+                    for p in own.iter().filter(|p| p.title == "Tidality test") {
+                        session.delete_playlist(&p.uuid).await?;
+                        println!("deleted {}", p.uuid);
+                    }
+                    return Ok(());
+                }
+            };
+            let steps = async {
+                let len = session.add_to_playlist(&uuid, &[a]).await?;
+                println!("added one: length {len}");
+                let len = session.add_to_playlist(&uuid, &[b]).await?;
+                println!("added another: length {len}");
+                let tracks = session
+                    .container_tracks(&tidality_core::Container::Playlist(tidality_core::PlaylistItem {
+                        uuid: uuid.clone(),
+                        title: String::new(),
+                        track_count: None,
+                        owned: true,
+                    }))
+                    .await?;
+                println!("order: {:?}", tracks.iter().map(|t| t.id).collect::<Vec<_>>());
+                println!("remove index 0 claiming track {b} (wrong): {}", session.remove_from_playlist(&uuid, 0, b).await?);
+                println!("remove index 0 as track {a}: {}", session.remove_from_playlist(&uuid, 0, a).await?);
+                let tracks = session
+                    .container_tracks(&tidality_core::Container::Playlist(tidality_core::PlaylistItem {
+                        uuid: uuid.clone(),
+                        title: String::new(),
+                        track_count: None,
+                        owned: true,
+                    }))
+                    .await?;
+                println!("left: {:?}", tracks.iter().map(|t| t.id).collect::<Vec<_>>());
+                anyhow::Ok(())
+            }
+            .await;
+            if let Err(e) = steps {
+                println!("a step failed: {e}");
+            }
+            session.delete_playlist(&uuid).await?;
+            let still = session.own_playlists().await?.iter().any(|p| p.uuid == uuid);
+            println!("deleted; still listed: {still}");
+        }
+        "collection" => {
+            use tidality_core::{CollectionKind, Listing};
+            let session = open_session(&args).await?;
+            for kind in [CollectionKind::Tracks, CollectionKind::Albums, CollectionKind::Artists, CollectionKind::Playlists] {
+                let started = std::time::Instant::now();
+                let listing = session.collection(kind).await?;
+                let first: Vec<String> = match &listing {
+                    Listing::Tracks(v) => v.iter().take(2).map(|t| format!("{} (album {:?})", t.title, t.album_id)).collect(),
+                    Listing::Albums(v) => v.iter().take(2).map(|a| format!("{} by {:?}", a.title, a.artists.iter().map(|x| (x.id, &x.name)).collect::<Vec<_>>())).collect(),
+                    Listing::Artists(v) => v.iter().take(2).map(|a| format!("{} ({})", a.name, a.id)).collect(),
+                    Listing::Playlists(v) => v.iter().take(3).map(|p| format!("{} ({:?} tracks, owned {})", p.title, p.track_count, p.owned)).collect(),
+                };
+                println!("{kind:?}: {} in {:?}; {first:?}", listing.len(), started.elapsed());
+            }
+            let own = session.own_playlists().await?;
+            println!("own playlists: {}", own.len());
         }
         "whoami" => {
             let session = open_session(&args).await?;

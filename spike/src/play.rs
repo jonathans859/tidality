@@ -142,7 +142,7 @@ pub async fn run(
         if last_report.elapsed() >= Duration::from_secs(1) {
             last_report = Instant::now();
             let u = playback.underruns();
-            if u != last_underruns || play_start.elapsed().as_secs() % 10 == 0 {
+            if u != last_underruns || play_start.elapsed().as_secs().is_multiple_of(10) {
                 println!(
                     "[{:6.2}] position {}, underruns {}",
                     play_start.elapsed().as_secs_f64(), fmt_time(playback.position_secs()), u
