@@ -92,8 +92,10 @@ impl TrackItem {
 }
 
 /// Which part of the collection ("My Collection" in TIDAL's apps).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum CollectionKind {
+    #[default]
     Tracks,
     Albums,
     Artists,

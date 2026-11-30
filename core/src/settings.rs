@@ -4,7 +4,7 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
-use crate::{Quality, Repeat};
+use crate::{CollectionKind, Quality, Repeat};
 
 pub const SETTINGS_FILE: &str = "settings.json";
 
@@ -18,11 +18,19 @@ pub struct Settings {
     pub volume: f32,
     pub shuffle: bool,
     pub repeat: Repeat,
+    /// The part of the collection shown last, which the window opens on.
+    pub collection_kind: CollectionKind,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { quality: Quality::HiResLossless, volume: 0.5, shuffle: false, repeat: Repeat::Off }
+        Self {
+            quality: Quality::HiResLossless,
+            volume: 0.5,
+            shuffle: false,
+            repeat: Repeat::Off,
+            collection_kind: CollectionKind::Tracks,
+        }
     }
 }
 

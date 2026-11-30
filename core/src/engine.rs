@@ -102,6 +102,8 @@ pub enum Command {
     SetShuffle(bool),
     SetRepeat(Repeat),
     SetQuality(Quality),
+    /// Remembers which part of the collection is shown, for the next start.
+    SetCollectionKind(CollectionKind),
     /// 0.0 to 1.0.
     SetVolume(f32),
     /// Answered by [`Event::Position`].
@@ -185,6 +187,8 @@ pub enum Failure {
     Session(String),
     Search(String),
     Open(String),
+    /// A part of the collection couldn't be listed.
+    OpenCollection { kind: CollectionKind, reason: String },
     /// Changing the collection or a playlist failed.
     Collection(String),
     /// The playlist changed since it was listed, so nothing was removed.
@@ -631,7 +635,7 @@ impl Core {
                     .await;
                     match result {
                         Ok(listing) => shared.emit(Event::CollectionOpened { request, kind, listing }),
-                        Err(e) => shared.fail(Failure::Open(e)),
+                        Err(reason) => shared.fail(Failure::OpenCollection { kind, reason }),
                     }
                 });
             }
@@ -778,6 +782,10 @@ impl Core {
                 self.save_settings();
                 // A track preloaded at the old tier would play at it.
                 self.drop_preload();
+            }
+            Command::SetCollectionKind(kind) => {
+                self.settings.collection_kind = kind;
+                self.save_settings();
             }
             Command::SetVolume(v) => {
                 let v = v.clamp(0.0, 1.0);
