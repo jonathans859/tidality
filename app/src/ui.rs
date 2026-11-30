@@ -2098,6 +2098,11 @@ fn go_back(ui: &Ui, state: &Rc<RefCell<State>>) {
     st.open_request = None;
     if st.stack.len() > 1 {
         st.stack.pop();
+        if matches!(st.top().screen, Screen::Collection) {
+            // Dropped as out of date while it wasn't shown: it's read again.
+            let kind = st.collection_kind.collection();
+            items::load_collection(&mut st, kind);
+        }
         fill_list(ui, &mut st);
     } else {
         drop(st);
