@@ -1,20 +1,23 @@
-//! HI_RES_LOSSLESS: DASH segments → fMP4 remux → Symphonia FLAC decoder.
+//! DASH (every tier under a PKCE login): segments → fMP4 remux → Symphonia's FLAC or
+//! AAC decoder.
 
 use std::collections::HashMap;
 
 use bytes::Bytes;
 use symphonia::core::{
     audio::Channels,
-    codecs::audio::{AudioCodecParameters, AudioDecoder, AudioDecoderOptions, well_known::CODEC_ID_FLAC},
+    codecs::audio::{
+        AudioCodecParameters, AudioDecoder, AudioDecoderOptions,
+        well_known::{CODEC_ID_AAC, CODEC_ID_FLAC},
+    },
     packet::PacketRef,
     units::{Duration, Timestamp},
 };
-use symphonia::default::codecs::FlacDecoder;
 use tokio::{runtime::Handle, task::JoinHandle};
 
 use crate::{
     Error,
-    fmp4::{self, Frame, InitInfo},
+    fmp4::{self, Frame, InitCodec, InitInfo},
     manifest::DashManifest,
     source::{Source, StreamFormat, apply_skip},
 };
@@ -25,7 +28,7 @@ const PREFETCH: usize = 2;
 pub struct DashSource {
     manifest: DashManifest,
     init: InitInfo,
-    decoder: FlacDecoder,
+    decoder: Box<dyn AudioDecoder>,
     format: StreamFormat,
     rt: Handle,
     http: reqwest::Client,
@@ -74,29 +77,40 @@ impl DashSource {
                 manifest.content_protection.join(", ")
             )));
         }
-        if !manifest.codecs.eq_ignore_ascii_case("flac") {
+        let codecs = manifest.codecs.to_ascii_lowercase();
+        if codecs != "flac" && !codecs.starts_with("mp4a") {
             return Err(Error::Unsupported(format!("DASH codec {:?}", manifest.codecs)));
         }
         let init_bytes = fetch(http.clone(), manifest.init_url.clone()).await?;
         let init = fmp4::parse_init(&init_bytes)?;
 
         let mut params = AudioCodecParameters::new();
-        params
-            .for_codec(CODEC_ID_FLAC)
-            .with_sample_rate(init.sample_rate)
-            .with_extra_data(init.streaminfo.clone());
-        let decoder = FlacDecoder::try_new(&params, &AudioDecoderOptions::default())?;
-        let channels = decoder
-            .codec_params()
-            .channels
-            .as_ref()
-            .map(Channels::count)
-            .unwrap_or(init.channels as usize) as u16;
+        let (name, bits) = match &init.codec {
+            InitCodec::Flac { streaminfo, bits_per_sample } => {
+                params.for_codec(CODEC_ID_FLAC).with_extra_data(streaminfo.clone());
+                ("FLAC", Some(u32::from(*bits_per_sample)))
+            }
+            InitCodec::Aac { config } => {
+                params.for_codec(CODEC_ID_AAC).with_extra_data(config.clone());
+                ("AAC", None)
+            }
+        };
+        params.with_sample_rate(init.sample_rate);
+        let decoder = symphonia::default::get_codecs()
+            .make_audio_decoder(&params, &AudioDecoderOptions::default())
+            .map_err(|e| match e {
+                // Such as HE-AAC (LOW), which Symphonia's AAC-LC decoder refuses.
+                symphonia::core::errors::Error::Unsupported(what) => {
+                    Error::Unsupported(format!("{} ({what})", manifest.codecs))
+                }
+                e => e.into(),
+            })?;
+        let decoded = decoder.codec_params();
         let format = StreamFormat {
-            codec: "FLAC".into(),
-            sample_rate: init.sample_rate,
-            channels,
-            bits_per_sample: Some(init.bits_per_sample as u32),
+            codec: name.into(),
+            sample_rate: decoded.sample_rate.unwrap_or(init.sample_rate),
+            channels: decoded.channels.as_ref().map(Channels::count).unwrap_or(init.channels as usize) as u16,
+            bits_per_sample: bits,
         };
         let mut s = Self {
             manifest,
@@ -173,7 +187,7 @@ impl Source for DashSource {
     }
 
     fn duration_secs(&self) -> Option<f64> {
-        if self.init.total_samples > 0 {
+        if self.init.total_samples > 0 && self.init.sample_rate > 0 {
             Some(self.init.total_samples as f64 / self.init.sample_rate as f64)
         } else {
             Some(self.manifest.duration_secs())

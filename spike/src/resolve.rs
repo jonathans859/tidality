@@ -77,8 +77,8 @@ pub async fn run(session: &Session, id: u64, dump: Option<&Path>) -> Result<()> 
                         let bytes = r.bytes().await?;
                         match fmp4::parse_init(&bytes) {
                             Ok(i) => println!(
-                                "  Init segment (dfLa): {}-bit / {} Hz, {} channel(s), {} samples, timescale {}",
-                                i.bits_per_sample, i.sample_rate, i.channels, i.total_samples, i.timescale
+                                "  Init segment: {:?}, {} Hz, {} channel(s), {} samples, timescale {}",
+                                i.codec, i.sample_rate, i.channels, i.total_samples, i.timescale
                             ),
                             Err(e) => println!("  Init segment not understood: {e}"),
                         }
