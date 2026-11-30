@@ -17,6 +17,8 @@ serde.workspace = true
 serde_json.workspace = true
 bytes.workspace = true
 stream-download.workspace = true
+# The spectrum for checking whether a lossless track is what it says (inspect.rs).
+realfft = "3.5"
 
 # WASAPI exclusive mode, opt-in: cpal opens shared-mode streams only.
 [target.'cfg(target_os = "windows")'.dependencies]

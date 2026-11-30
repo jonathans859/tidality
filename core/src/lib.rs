@@ -28,7 +28,7 @@ pub use engine::{
     QueueRow, QueueView, TrackSource,
 };
 pub use tidality_player::queue::Repeat;
-pub use tidality_player::{ExclusiveFailure, OutputPrefs, output_devices};
+pub use tidality_player::{ExclusiveFailure, Finding, Inspection, OutputPrefs, output_devices};
 pub use quality::Quality;
 pub use session::{DeviceLogin, LoginKind, PlaybackInfo, Session, TrackSummary};
 pub use settings::{Settings, UpdateChannel};

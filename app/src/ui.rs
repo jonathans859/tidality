@@ -1406,6 +1406,14 @@ fn handle(ui: &Ui, state: &Rc<RefCell<State>>, event: CoreEvent) {
                 say(ui, &s::exclusive_failed(&why), Some(Priority::Medium));
             }
         }
+        CoreEvent::Inspected { entry, inspection } => {
+            let mut st = state.borrow_mut();
+            let paused = st.paused;
+            if let Some(now) = st.now.as_mut().filter(|n| n.entry == entry) {
+                now.inspection = Some(inspection);
+                ui.now.change_value(&s::now_playing_text(now, paused));
+            }
+        }
         CoreEvent::Paused(paused) => {
             let mut st = state.borrow_mut();
             st.paused = paused;

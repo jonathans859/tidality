@@ -46,6 +46,9 @@ tidality-spike <command>
 
   bench <track-id> <tier> [--session S]
                                Decode the whole track without output, as fast as possible.
+  inspect <tier> <track-id>... [--session S]
+                               Check, silently, whether each lossless track is what its
+                               format says (padded bits, upsampling, a lossy source).
 
   --session device|pkce picks a saved login (default: pkce if present, else device).
 ";
@@ -398,6 +401,47 @@ async fn main() -> Result<()> {
             })
             .await??;
             println!("Decoded {samples} samples in {} ms", t.elapsed().as_millis());
+        }
+        "inspect" => {
+            let tier = args
+                .get(1)
+                .and_then(|t| Quality::from_api_name(&t.to_ascii_uppercase()))
+                .ok_or_else(|| anyhow!("tier must be LOW, HIGH, LOSSLESS or HI_RES_LOSSLESS"))?;
+            let session = open_session(&args).await?;
+            for id in args[2..].iter().take_while(|a| !a.starts_with("--")) {
+                let id = parse_track_id(Some(id))?;
+                let info = session.playback_info(id, tier).await?;
+                let manifest = tidality_player::Manifest::parse(&info.manifest_mime_type, &info.manifest)?;
+                let source = tidality_player::open_source(&manifest, reqwest::Client::new()).await?;
+                let format = source.format().describe();
+                let (mut source, slot) = tidality_player::inspect(source);
+                let Some(slot) = slot else {
+                    println!("{id}: {format}: not lossless, not checked");
+                    continue;
+                };
+                let t = std::time::Instant::now();
+                let probe = slot.clone();
+                let seconds = tokio::task::spawn_blocking(move || -> Result<f64> {
+                    let mut out = Vec::new();
+                    let mut samples = 0u64;
+                    while probe.get().is_none() && source.decode_next(&mut out)? {
+                        samples += out.len() as u64;
+                        out.clear();
+                    }
+                    let f = source.format();
+                    Ok(samples as f64 / f64::from(f.channels) / f64::from(f.sample_rate))
+                })
+                .await??;
+                match slot.get() {
+                    Some(i) => println!(
+                        "{id}: {format}: {:?} -> {:?} ({seconds:.0} s of audio, {} ms)",
+                        i,
+                        i.findings(),
+                        t.elapsed().as_millis()
+                    ),
+                    None => println!("{id}: {format}: no result (too short or too quiet)"),
+                }
+            }
         }
         "play" => {
             let id = parse_track_id(args.get(1))?;

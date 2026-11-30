@@ -18,7 +18,7 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use tidality_player::queue::{Queue, Repeat};
-use tidality_player::{ExclusiveFailure, Manifest, OutputPrefs, Playback, Source};
+use tidality_player::{ExclusiveFailure, Inspection, InspectionSlot, Manifest, OutputPrefs, Playback, Source};
 use tokio::sync::{RwLock, Semaphore, mpsc};
 
 use crate::vault::Vault;
@@ -182,6 +182,8 @@ pub struct NowPlaying {
     pub output: AudioOutput,
     /// It followed the previous track in the same output, with no gap.
     pub gapless: bool,
+    /// What the samples showed, once [`Event::Inspected`] has said. Lossless tracks only.
+    pub inspection: Option<Inspection>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -271,6 +273,8 @@ pub enum Event {
     QueueEdge { forward: bool },
     /// Nothing is playing when `secs` is `None`.
     Position { secs: Option<f64>, duration: Option<f64> },
+    /// The playing lossless track's samples have been checked, about 20 seconds in.
+    Inspected { entry: u64, inspection: Inspection },
     Failed(Failure),
 }
 
@@ -340,6 +344,8 @@ struct Prepared {
     source: Box<dyn Source>,
     requested: Quality,
     granted: Option<Quality>,
+    /// Where the source's inspection appears; lossless sources only.
+    inspection: Option<InspectionSlot>,
 }
 
 /// What the engine loop receives: commands, and results of its own tasks and the
@@ -1179,7 +1185,8 @@ async fn load(
                 if superseded() {
                     return Ok(None);
                 }
-                return Ok(Some(Prepared { entry, track: track.clone(), source, requested, granted }));
+                let (source, inspection) = tidality_player::inspect(source);
+                return Ok(Some(Prepared { entry, track: track.clone(), source, requested, granted, inspection }));
             }
             Err(tidality_player::Error::Unsupported(what)) => {
                 tracing::info!("track {} at {q}: {what}; trying a lower tier", track.id);
@@ -1304,11 +1311,21 @@ struct Meta {
     track: TrackItem,
     requested: Quality,
     granted: Option<Quality>,
+    inspection: Option<InspectionSlot>,
+    /// The inspection was sent on.
+    inspected: bool,
 }
 
 impl Meta {
     fn of(p: &Prepared) -> Self {
-        Self { entry: p.entry, track: p.track.clone(), requested: p.requested, granted: p.granted }
+        Self {
+            entry: p.entry,
+            track: p.track.clone(),
+            requested: p.requested,
+            granted: p.granted,
+            inspection: p.inspection.clone(),
+            inspected: false,
+        }
     }
 }
 
@@ -1507,6 +1524,7 @@ impl Audio {
                 exclusive_failed: o.exclusive_failed.clone(),
             },
             gapless,
+            inspection: None,
         }));
         let _ = self.core.send(Msg::NowAt { seq: self.seq, entry: meta.entry });
     }
@@ -1529,6 +1547,14 @@ impl Audio {
             self.announce(playback, &meta, true);
             self.current = Some(meta);
             self.asked = false;
+        }
+        if let Some(meta) = self.current.as_mut()
+            && !meta.inspected
+            && let Some(inspection) = meta.inspection.as_ref().and_then(InspectionSlot::get)
+        {
+            meta.inspected = true;
+            tracing::info!("track {} inspected: {inspection:?}", meta.track.id);
+            self.sink.send(Event::Inspected { entry: meta.entry, inspection });
         }
         if playback.is_finished() {
             match self.fallback.take() {

@@ -6,6 +6,7 @@
 use tidality_core::{
     AlbumItem, ArtistItem, AudioFormat, CollectionKind, Container, Entry, Failure, LoginKind, MixItem, NowPlaying,
     Page, PlayFailure, PlaylistItem, Quality, Repeat, SearchResults, Section, TrackItem, ExclusiveFailure, UpdateChannel,
+    Finding, Inspection,
 };
 
 pub const APP_NAME: &str = "Tidality";
@@ -638,7 +639,38 @@ pub fn now_playing_text(n: &NowPlaying, paused: bool) -> String {
         output.push_str(&format!(" at {}.", khz(n.output.device_rate)));
     }
     lines.push(output);
+    if let Some(i) = &n.inspection {
+        lines.push(inspection_line(i));
+    }
     lines.join("\n")
+}
+
+/// The content check's result, one line. Shown, never spoken.
+pub fn inspection_line(i: &Inspection) -> String {
+    let found = i.findings();
+    if found.is_empty() {
+        return "Content check: nothing suspicious.".to_owned();
+    }
+    let parts: Vec<String> = found
+        .iter()
+        .map(|f| match f {
+            Finding::PaddedBits { used, bits } => format!("only {used} of its {bits} bits carry sound"),
+            Finding::Upsampled { cutoff_hz } => format!(
+                "nothing above {}, likely upsampled from {}",
+                khz_rounded(*cutoff_hz),
+                if *cutoff_hz <= 22_600 { "44.1 kHz" } else { "44.1 or 48 kHz" }
+            ),
+            Finding::LossySource { cutoff_hz } => {
+                format!("cut off at {}, likely made from a lossy file such as MP3", khz_rounded(*cutoff_hz))
+            }
+        })
+        .collect();
+    format!("Content check: {}.", parts.join("; "))
+}
+
+/// A cutoff to the nearest half kilohertz: the analysis isn't finer than that.
+fn khz_rounded(hz: u32) -> String {
+    khz((hz + 250) / 500 * 500)
 }
 
 pub fn window_title(n: Option<&NowPlaying>) -> String {

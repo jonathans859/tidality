@@ -98,6 +98,18 @@ impl DirectSource {
         .map_err(|e| Error::Network(e.to_string()))?
     }
 
+    /// A local file, for tests that need real recordings.
+    #[cfg(test)]
+    pub(crate) fn open_file(path: &std::path::Path) -> Result<Self, Error> {
+        let file = std::fs::File::open(path).map_err(|e| Error::Network(e.to_string()))?;
+        let mss = MediaSourceStream::new(Box::new(file), MediaSourceStreamOptions::default());
+        let mut hint = Hint::new();
+        if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+            hint.with_extension(ext);
+        }
+        Self::from_stream(mss, &hint)
+    }
+
     fn from_stream(mss: MediaSourceStream<'static>, hint: &Hint) -> Result<Self, Error> {
         let reader = symphonia::default::get_probe().probe(
             hint,
