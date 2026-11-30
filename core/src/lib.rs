@@ -10,12 +10,17 @@ pub mod engine;
 mod files;
 mod quality;
 mod collection;
+mod discover;
+pub mod links;
 mod session;
 mod settings;
 
 pub use catalog::{
-    AlbumItem, ArtistItem, CollectionKind, Container, Favorite, Listing, PlaylistItem, SearchResults, TrackItem,
+    AlbumItem, ArtistItem, CollectionKind, Container, Entry, Favorite, Listing, MixItem, Page, PageLink, PageRef,
+    PlaylistItem, RadioSeed, SearchResults, Section, TrackItem,
 };
+pub use discover::Resolved;
+pub use links::Link;
 pub use credentials::{ClientPair, Credentials};
 pub use engine::{
     Account, AudioFormat, AudioOutput, Command, Engine, Event, EventSink, Failure, NowPlaying, PlayFailure,

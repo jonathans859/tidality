@@ -400,6 +400,18 @@ impl Session {
                     }
                 }
             }
+            Container::Mix(mix) => {
+                let mut offset = 0;
+                loop {
+                    let page = self.client.get_mix_tracks(mix.id.clone(), Some(PAGE), Some(offset)).await?;
+                    let got = page.items.len() as u32;
+                    out.extend(page.items.into_iter().map(track_item));
+                    offset += got;
+                    if got == 0 || offset >= page.total_number_of_items || offset >= MAX_LISTING {
+                        break;
+                    }
+                }
+            }
             Container::Artist(artist) => {
                 let page = self.client.get_artist_tracks(artist.id.to_string(), Some(PAGE), Some(0)).await?;
                 out.extend(page.items.into_iter().map(track_item));

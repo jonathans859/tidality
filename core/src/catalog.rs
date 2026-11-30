@@ -66,6 +66,14 @@ pub struct SearchResults {
     pub playlists: Vec<PlaylistItem>,
 }
 
+/// A mix: a radio station from a track or artist, or one of TIDAL's made-for-you lists.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MixItem {
+    pub id: String,
+    pub title: String,
+    pub subtitle: Option<String>,
+}
+
 /// Something that opens to a list of tracks.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Container {
@@ -73,6 +81,60 @@ pub enum Container {
     /// An artist's top tracks.
     Artist(ArtistItem),
     Playlist(PlaylistItem),
+    Mix(MixItem),
+}
+
+/// A link to another of TIDAL's pages (a genre, "show all" of a section), by its API path.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PageLink {
+    /// Empty when TIDAL gives none, as for most "show all" links.
+    pub title: String,
+    pub path: String,
+}
+
+/// One row of a section.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Entry {
+    Track(TrackItem),
+    Album(AlbumItem),
+    Artist(ArtistItem),
+    Playlist(PlaylistItem),
+    Mix(MixItem),
+    Page(PageLink),
+}
+
+/// One shelf of a page, such as "Custom mixes" or "EP & Singles".
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Section {
+    /// May be empty.
+    pub title: String,
+    pub entries: Vec<Entry>,
+    /// The whole list, when the section shows only part of it.
+    pub more: Option<PageLink>,
+}
+
+/// One of TIDAL's pages: the home feed, Explore, a genre, an artist.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Page {
+    pub title: String,
+    pub sections: Vec<Section>,
+}
+
+/// Which page to open.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PageRef {
+    /// The personal home feed.
+    Home,
+    /// By API path, such as `pages/explore` or a [`PageLink`]'s.
+    Path(String),
+    Artist(ArtistItem),
+}
+
+/// What a radio starts from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RadioSeed {
+    Track(TrackItem),
+    Artist(ArtistItem),
 }
 
 impl TrackItem {

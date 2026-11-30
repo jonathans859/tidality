@@ -21,7 +21,12 @@ use tidality_player::queue::{Queue, Repeat};
 use tidality_player::{Manifest, Playback, Source};
 use tokio::sync::{RwLock, Semaphore, mpsc};
 
-use crate::catalog::{CollectionKind, Container, Favorite, Listing, PlaylistItem, SearchResults, TrackItem};
+use crate::catalog::{
+    CollectionKind, Container, Entry, Favorite, Listing, Page, PageRef, PlaylistItem, RadioSeed, SearchResults, Section,
+    TrackItem,
+};
+use crate::discover::Resolved;
+use crate::links::Link;
 use crate::settings::Settings;
 use crate::{Credentials, LoginKind, Quality, Session};
 
@@ -61,6 +66,13 @@ pub enum Command {
     Search { request: u64, query: String },
     /// Lists a container's tracks. Answered by [`Event::Opened`].
     Open { request: u64, container: Container },
+    /// Reads one of TIDAL's pages. Answered by [`Event::PageOpened`].
+    OpenPage { request: u64, page: PageRef },
+    /// Lists the tracks of a track's or artist's radio. Answered by [`Event::Opened`].
+    OpenRadio { request: u64, seed: RadioSeed },
+    /// Opens what a tidal.com link points to: [`Event::Opened`] for an album, playlist or
+    /// mix, [`Event::PageOpened`] for an artist, or for a track (a page holding it).
+    OpenLink { request: u64, link: Link },
     /// Makes `tracks` the queue and plays the one at `start`.
     PlayTracks { tracks: Vec<TrackItem>, start: usize },
     /// Adds tracks at the end of the queue, or right after the current track.
@@ -224,6 +236,7 @@ pub enum Event {
     /// `positions[i]` is where `tracks[i]` sits in the container, for removing it from a
     /// playlist.
     Opened { request: u64, container: Container, tracks: Vec<TrackItem>, positions: Vec<usize> },
+    PageOpened { request: u64, page: Page },
     CollectionOpened { request: u64, kind: CollectionKind, listing: Listing },
     FavoriteSet { item: Favorite, on: bool },
     OwnPlaylists(Vec<PlaylistItem>),
@@ -586,6 +599,74 @@ impl Core {
                     .await;
                     match result {
                         Ok((tracks, positions)) => shared.emit(Event::Opened { request, container, tracks, positions }),
+                        Err(e) => shared.fail(Failure::Open(e)),
+                    }
+                });
+            }
+            Command::OpenPage { request, page } => {
+                let Some(session) = self.session.clone() else { return };
+                let shared = self.shared.clone();
+                tokio::spawn(async move {
+                    let result = async {
+                        let s = fresh(&shared, &session).await?;
+                        let _permit = shared.throttle.acquire().await;
+                        s.page(&page).await.map_err(|e| e.to_string())
+                    }
+                    .await;
+                    match result {
+                        Ok(page) => shared.emit(Event::PageOpened { request, page }),
+                        Err(e) => shared.fail(Failure::Open(e)),
+                    }
+                });
+            }
+            Command::OpenRadio { request, seed } => {
+                let Some(session) = self.session.clone() else { return };
+                let shared = self.shared.clone();
+                tokio::spawn(async move {
+                    let result = async {
+                        let s = fresh(&shared, &session).await?;
+                        let _permit = shared.throttle.acquire().await;
+                        let mix = s.radio(&seed).await.map_err(|e| e.to_string())?;
+                        let container = Container::Mix(mix);
+                        let (tracks, positions) = s.container_tracks_at(&container).await.map_err(|e| e.to_string())?;
+                        Ok::<_, String>(Event::Opened { request, container, tracks, positions })
+                    }
+                    .await;
+                    match result {
+                        Ok(event) => shared.emit(event),
+                        Err(e) => shared.fail(Failure::Open(e)),
+                    }
+                });
+            }
+            Command::OpenLink { request, link } => {
+                let Some(session) = self.session.clone() else { return };
+                let shared = self.shared.clone();
+                tokio::spawn(async move {
+                    let result = async {
+                        let s = fresh(&shared, &session).await?;
+                        let _permit = shared.throttle.acquire().await;
+                        Ok::<_, String>(match s.resolve(&link).await.map_err(|e| e.to_string())? {
+                            Resolved::Container(container) => {
+                                let (tracks, positions) =
+                                    s.container_tracks_at(&container).await.map_err(|e| e.to_string())?;
+                                Event::Opened { request, container, tracks, positions }
+                            }
+                            Resolved::Artist(artist) => {
+                                let page = s.page(&PageRef::Artist(artist)).await.map_err(|e| e.to_string())?;
+                                Event::PageOpened { request, page }
+                            }
+                            Resolved::Track(track) => Event::PageOpened {
+                                request,
+                                page: Page {
+                                    title: track.title.clone(),
+                                    sections: vec![Section { title: String::new(), entries: vec![Entry::Track(track)], more: None }],
+                                },
+                            },
+                        })
+                    }
+                    .await;
+                    match result {
+                        Ok(event) => shared.emit(event),
                         Err(e) => shared.fail(Failure::Open(e)),
                     }
                 });
