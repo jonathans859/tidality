@@ -4,7 +4,7 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
-use crate::Quality;
+use crate::{Quality, Repeat};
 
 pub const SETTINGS_FILE: &str = "settings.json";
 
@@ -16,11 +16,13 @@ pub struct Settings {
     pub quality: Quality,
     /// 0.0 to 1.0.
     pub volume: f32,
+    pub shuffle: bool,
+    pub repeat: Repeat,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { quality: Quality::HiResLossless, volume: 0.5 }
+        Self { quality: Quality::HiResLossless, volume: 0.5, shuffle: false, repeat: Repeat::Off }
     }
 }
 

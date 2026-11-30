@@ -3,7 +3,12 @@
 //! A front end starts one [`Engine`], sends it [`Command`]s and gets [`Event`]s back
 //! through an [`EventSink`]. Both are plain data, so any UI toolkit (or an FFI layer) can
 //! drive it without knowing about tokio. Inside, one thread runs a tokio runtime for the
-//! network, and one owns the audio output.
+//! network and the queue, and one owns the audio output.
+//!
+//! Playing through the queue: about [`PRELOAD_SECS`] before a track ends, the audio thread
+//! asks for the next one. The engine resolves it and hands the opened stream over; the
+//! player decodes it straight after the current track, with no gap, when the two share a
+//! sample rate and channel count, and opens a new output for it otherwise.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -12,6 +17,7 @@ use std::sync::mpsc as std_mpsc;
 use std::thread::JoinHandle;
 use std::time::Duration;
 
+use tidality_player::queue::{Queue, Repeat};
 use tidality_player::{Manifest, Playback, Source};
 use tokio::sync::{RwLock, Semaphore, mpsc};
 
@@ -28,7 +34,13 @@ const SEARCH_LIMIT: u32 = 50;
 /// Requests to TIDAL in flight at once. Anything more waits its turn.
 const MAX_REQUESTS: usize = 2;
 /// How often the audio thread looks at a playing track when nothing else happens.
-const AUDIO_TICK: Duration = Duration::from_millis(250);
+const AUDIO_TICK: Duration = Duration::from_millis(100);
+/// How long before a track ends the next one is resolved and opened.
+pub const PRELOAD_SECS: f64 = 20.0;
+/// Previous goes back a track only this close to the start; later it restarts the track.
+const RESTART_SECS: f64 = 3.0;
+/// `position_ms` when nothing plays.
+const NO_POSITION: u64 = u64::MAX;
 
 /// Something the front end asks for.
 #[derive(Debug, Clone)]
@@ -49,9 +61,29 @@ pub enum Command {
     Search { request: u64, query: String },
     /// Lists a container's tracks. Answered by [`Event::Opened`].
     Open { request: u64, container: Container },
-    Play(TrackItem),
+    /// Makes `tracks` the queue and plays the one at `start`.
+    PlayTracks { tracks: Vec<TrackItem>, start: usize },
+    /// Adds tracks at the end of the queue, or right after the current track.
+    AddToQueue { tracks: Vec<TrackItem>, next: bool },
+    /// Fetches a container's tracks and adds them, as [`Command::AddToQueue`].
+    AddContainerToQueue { container: Container, next: bool },
+    /// Plays the queue entry with this id.
+    PlayEntry(u64),
+    RemoveEntry(u64),
+    /// Removes every entry but the current one.
+    /// Empties the queue; with `keep_current`, all but the track playing.
+    ClearQueue { keep_current: bool },
+    Next,
+    /// Back a track, or to the start of this one when it has played a few seconds.
+    Previous,
     TogglePause,
     Stop,
+    /// Seconds forward (or back, when negative) in the current track.
+    SeekBy(f64),
+    /// Seconds from the start of the current track.
+    SeekTo(f64),
+    SetShuffle(bool),
+    SetRepeat(Repeat),
     SetQuality(Quality),
     /// 0.0 to 1.0.
     SetVolume(f32),
@@ -73,7 +105,7 @@ pub struct Account {
 /// The decoded stream, as it leaves the decoder.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AudioFormat {
-    /// Lower-case codec name, such as `flac` or `aac`.
+    /// Codec name, such as `FLAC` or `AAC`.
     pub codec: String,
     pub sample_rate: u32,
     pub channels: u16,
@@ -92,11 +124,30 @@ pub struct AudioOutput {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NowPlaying {
     pub track: TrackItem,
+    /// The queue entry playing.
+    pub entry: u64,
     pub requested: Quality,
     /// The tier TIDAL delivered, which can be lower than asked for.
     pub granted: Option<Quality>,
     pub format: AudioFormat,
     pub output: AudioOutput,
+    /// It followed the previous track in the same output, with no gap.
+    pub gapless: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QueueRow {
+    pub id: u64,
+    pub track: TrackItem,
+}
+
+/// The whole queue, sent whenever it changes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QueueView {
+    pub rows: Vec<QueueRow>,
+    pub current: Option<u64>,
+    pub shuffle: bool,
+    pub repeat: Repeat,
 }
 
 /// Why something failed. `detail` strings come from libraries and are for logs and
@@ -141,12 +192,18 @@ pub enum Event {
     Opened { request: u64, container: Container, tracks: Vec<TrackItem> },
     /// A play request was accepted; sound follows with [`Event::Playing`].
     Loading(TrackItem),
+    /// A track started to be heard, by request or by the queue moving on.
     Playing(NowPlaying),
     Paused(bool),
     /// Playback stopped because the front end asked.
     Stopped,
-    /// The track played to its end.
+    /// The last track in the queue played to its end.
     Finished(TrackItem),
+    Queue(QueueView),
+    /// Tracks went into the queue (`next`: after the current track).
+    Added { count: usize, next: bool },
+    /// Next at the end of the queue, or Previous at its start, with nothing there.
+    QueueEdge { forward: bool },
     /// Nothing is playing when `secs` is `None`.
     Position { secs: Option<f64>, duration: Option<f64> },
     Failed(Failure),
@@ -187,8 +244,9 @@ impl Engine {
                     return;
                 }
             };
-            let audio = AudioThread::spawn(sink.clone());
-            rt.block_on(run(config_dir, sink, loop_tx, rx, audio.tx.clone()));
+            let position = Arc::new(AtomicU64::new(NO_POSITION));
+            let audio = AudioThread::spawn(sink.clone(), loop_tx.clone(), position.clone());
+            rt.block_on(run(config_dir, sink, loop_tx, rx, audio.tx.clone(), position));
             // Playback (and with it any DASH download task) goes before the runtime.
             audio.stop();
             rt.shutdown_timeout(Duration::from_secs(1));
@@ -210,12 +268,33 @@ impl Drop for Engine {
     }
 }
 
-/// What the engine loop receives: commands, and results of its own tasks.
+/// A track resolved and opened, ready for the audio thread.
+struct Prepared {
+    entry: u64,
+    track: TrackItem,
+    source: Box<dyn Source>,
+    requested: Quality,
+    granted: Option<Quality>,
+}
+
+/// What the engine loop receives: commands, and results of its own tasks and the
+/// audio thread.
 enum Msg {
     Command(Command),
     LoginDone(Box<Session>),
     /// A PKCE finish failed; the pending login comes back so another address can be tried.
     BrowserLoginFailed(Box<Session>, String),
+    /// A container's tracks, fetched for adding to the queue.
+    ContainerTracks { tracks: Vec<TrackItem>, next: bool },
+    /// A track to play now (`preload: None`) or after the current one.
+    Loaded { seq: u64, preload: Option<u64>, prepared: Prepared },
+    LoadFailed { seq: u64, preload: Option<u64>, entry: u64, track: TrackItem, auto: bool, reason: PlayFailure },
+    /// From the audio thread: this entry started to be heard.
+    NowAt { seq: u64, entry: u64 },
+    /// From the audio thread: the track ends soon and nothing follows it yet.
+    WantNext { seq: u64 },
+    /// From the audio thread: the track ended and nothing followed it.
+    Ended { seq: u64 },
     Shutdown,
 }
 
@@ -228,6 +307,7 @@ struct Shared {
     /// Bumped by every play and stop. A load that finds it changed gives up.
     play_seq: AtomicU64,
     audio: std_mpsc::Sender<AudioCmd>,
+    tx: mpsc::UnboundedSender<Msg>,
 }
 
 impl Shared {
@@ -239,11 +319,14 @@ impl Shared {
         tracing::warn!("{failure:?}");
         self.emit(Event::Failed(failure));
     }
+
+    fn seq(&self) -> u64 {
+        self.play_seq.load(Ordering::SeqCst)
+    }
 }
 
 struct Core {
     shared: Arc<Shared>,
-    tx: mpsc::UnboundedSender<Msg>,
     credentials: Option<Credentials>,
     session: Option<Arc<RwLock<Session>>>,
     settings: Settings,
@@ -251,6 +334,15 @@ struct Core {
     pending_browser: Option<Session>,
     /// A device-code login polling TIDAL.
     login_task: Option<tokio::task::JoinHandle<()>>,
+    queue: Queue<TrackItem>,
+    /// The entry being resolved, or handed to the audio thread, to follow the current
+    /// one; with the number that tells its result from older ones.
+    preload: Option<(u64, u64)>,
+    preload_gen: u64,
+    /// Tracks skipped in a row because they couldn't be played.
+    skipped: usize,
+    /// Milliseconds into the track being heard, kept by the audio thread.
+    position_ms: Arc<AtomicU64>,
 }
 
 async fn run(
@@ -259,9 +351,17 @@ async fn run(
     tx: mpsc::UnboundedSender<Msg>,
     mut rx: mpsc::UnboundedReceiver<Msg>,
     audio: std_mpsc::Sender<AudioCmd>,
+    position_ms: Arc<AtomicU64>,
 ) {
     let settings = Settings::load(&dir);
     let _ = audio.send(AudioCmd::Volume(settings.volume));
+    let seed = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(1);
+    let mut queue = Queue::new(seed);
+    queue.set_shuffle(settings.shuffle);
+    queue.set_repeat(settings.repeat);
     let shared = Arc::new(Shared {
         dir,
         sink,
@@ -269,15 +369,20 @@ async fn run(
         throttle: Semaphore::new(MAX_REQUESTS),
         play_seq: AtomicU64::new(0),
         audio,
+        tx,
     });
     let mut core = Core {
         shared,
-        tx,
         credentials: None,
         session: None,
         settings,
         pending_browser: None,
         login_task: None,
+        queue,
+        preload: None,
+        preload_gen: 0,
+        skipped: 0,
+        position_ms,
     };
     core.start_up().await;
     while let Some(msg) = rx.recv().await {
@@ -288,6 +393,14 @@ async fn run(
                 core.pending_browser = Some(*session);
                 core.shared.fail(Failure::Login(e));
             }
+            Msg::ContainerTracks { tracks, next } => core.add(tracks, next),
+            Msg::Loaded { seq, preload, prepared } => core.loaded(seq, preload, prepared),
+            Msg::LoadFailed { seq, preload, entry, track, auto, reason } => {
+                core.load_failed(seq, preload, entry, track, auto, reason);
+            }
+            Msg::NowAt { seq, entry } => core.now_at(seq, entry),
+            Msg::WantNext { seq } => core.want_next(seq),
+            Msg::Ended { seq } => core.ended(seq),
             Msg::Shutdown => break,
         }
     }
@@ -327,6 +440,7 @@ impl Core {
             None => None,
         };
         self.shared.emit(Event::Ready { settings: self.settings.clone(), account });
+        self.emit_queue();
     }
 
     async fn handle(&mut self, command: Command) {
@@ -355,7 +469,7 @@ impl Core {
             }
             Command::FinishBrowserLogin(address) => {
                 let Some(mut session) = self.pending_browser.take() else { return };
-                let tx = self.tx.clone();
+                let tx = self.shared.tx.clone();
                 tokio::spawn(async move {
                     let msg = match session.finish_pkce_login(&address).await {
                         Ok(()) => Msg::LoginDone(Box::new(session)),
@@ -367,7 +481,6 @@ impl Core {
             Command::LoginWithDeviceCode => {
                 let Some(creds) = self.credentials.clone() else { return };
                 self.cancel_login();
-                let tx = self.tx.clone();
                 let shared = self.shared.clone();
                 self.login_task = Some(tokio::spawn(async move {
                     let (mut session, login) = match Session::begin_device_login(&creds).await {
@@ -377,7 +490,7 @@ impl Core {
                     shared.emit(Event::DeviceLogin { url: login.url.clone(), code: login.user_code.clone() });
                     match session.finish_device_login(&login).await {
                         Ok(()) => {
-                            let _ = tx.send(Msg::LoginDone(Box::new(session)));
+                            let _ = shared.tx.send(Msg::LoginDone(Box::new(session)));
                         }
                         Err(e) => shared.fail(Failure::Login(e.to_string())),
                     }
@@ -388,6 +501,8 @@ impl Core {
                 self.cancel_login();
                 self.stop();
                 self.session = None;
+                self.queue.replace(Vec::new(), 0);
+                self.emit_queue();
                 for name in std::iter::once(SESSION_FILE).chain(OLD_SESSION_FILES) {
                     let _ = std::fs::remove_file(self.shared.dir.join(name));
                 }
@@ -413,39 +528,101 @@ impl Core {
                 let Some(session) = self.session.clone() else { return };
                 let shared = self.shared.clone();
                 tokio::spawn(async move {
-                    let result = async {
-                        let s = fresh(&shared, &session).await?;
-                        let _permit = shared.throttle.acquire().await;
-                        s.container_tracks(&container).await.map_err(|e| e.to_string())
-                    }
-                    .await;
-                    match result {
+                    match container_tracks(&shared, &session, &container).await {
                         Ok(tracks) => shared.emit(Event::Opened { request, container, tracks }),
                         Err(e) => shared.fail(Failure::Open(e)),
                     }
                 });
             }
-            Command::Play(track) => {
+            Command::PlayTracks { tracks, start } => {
+                if let Some(id) = self.queue.replace(tracks, start) {
+                    self.skipped = 0;
+                    self.play_entry(id, false);
+                } else {
+                    self.emit_queue();
+                }
+            }
+            Command::AddToQueue { tracks, next } => self.add(tracks, next),
+            Command::AddContainerToQueue { container, next } => {
                 let Some(session) = self.session.clone() else { return };
                 let shared = self.shared.clone();
-                let seq = shared.play_seq.fetch_add(1, Ordering::SeqCst) + 1;
-                let quality = self.settings.quality;
-                shared.emit(Event::Loading(track.clone()));
                 tokio::spawn(async move {
-                    if let Err(reason) = load(&shared, &session, seq, quality, &track).await
-                        && shared.play_seq.load(Ordering::SeqCst) == seq
-                    {
-                        shared.fail(Failure::Play { track, reason });
+                    match container_tracks(&shared, &session, &container).await {
+                        Ok(tracks) => {
+                            let _ = shared.tx.send(Msg::ContainerTracks { tracks, next });
+                        }
+                        Err(e) => shared.fail(Failure::Open(e)),
                     }
                 });
+            }
+            Command::PlayEntry(id) => {
+                if self.queue.get(id).is_some() {
+                    self.skipped = 0;
+                    self.play_entry(id, false);
+                }
+            }
+            Command::RemoveEntry(id) => {
+                // The track playing plays on; the queue just no longer holds it.
+                if self.queue.remove(id).is_some() {
+                    self.queue_changed();
+                }
+            }
+            Command::ClearQueue { keep_current } => {
+                if keep_current {
+                    self.queue.clear_others();
+                } else {
+                    self.queue.clear();
+                }
+                self.queue_changed();
+            }
+            Command::Next => match self.queue.after_current() {
+                Some(id) => {
+                    self.skipped = 0;
+                    self.play_entry(id, false);
+                }
+                None => self.shared.emit(Event::QueueEdge { forward: true }),
+            },
+            Command::Previous => {
+                let position = self.position_ms.load(Ordering::Relaxed);
+                let playing = position != NO_POSITION;
+                if playing && position as f64 / 1000.0 > RESTART_SECS {
+                    let _ = self.shared.audio.send(AudioCmd::SeekTo(0.0));
+                } else if let Some(id) = self.queue.before_current() {
+                    self.skipped = 0;
+                    self.play_entry(id, false);
+                } else if playing {
+                    let _ = self.shared.audio.send(AudioCmd::SeekTo(0.0));
+                } else {
+                    self.shared.emit(Event::QueueEdge { forward: false });
+                }
             }
             Command::TogglePause => {
                 let _ = self.shared.audio.send(AudioCmd::TogglePause);
             }
             Command::Stop => self.stop(),
+            Command::SeekBy(secs) => {
+                let _ = self.shared.audio.send(AudioCmd::SeekBy(secs));
+            }
+            Command::SeekTo(secs) => {
+                let _ = self.shared.audio.send(AudioCmd::SeekTo(secs));
+            }
+            Command::SetShuffle(on) => {
+                self.queue.set_shuffle(on);
+                self.settings.shuffle = on;
+                self.save_settings();
+                self.queue_changed();
+            }
+            Command::SetRepeat(repeat) => {
+                self.queue.set_repeat(repeat);
+                self.settings.repeat = repeat;
+                self.save_settings();
+                self.queue_changed();
+            }
             Command::SetQuality(q) => {
                 self.settings.quality = q;
                 self.save_settings();
+                // A track preloaded at the old tier would play at it.
+                self.drop_preload();
             }
             Command::SetVolume(v) => {
                 let v = v.clamp(0.0, 1.0);
@@ -459,8 +636,171 @@ impl Core {
         }
     }
 
-    fn stop(&self) {
+    fn add(&mut self, tracks: Vec<TrackItem>, next: bool) {
+        let count = tracks.len();
+        if count == 0 {
+            return;
+        }
+        if next {
+            self.queue.insert_next(tracks);
+        } else {
+            self.queue.append(tracks);
+        }
+        self.queue_changed();
+        self.shared.emit(Event::Added { count, next });
+    }
+
+    /// Starts resolving `entry` to play it now. `auto` when the queue moved on by itself,
+    /// so a track that can't be played is skipped rather than ending playback.
+    fn play_entry(&mut self, entry: u64, auto: bool) {
+        let Some(session) = self.session.clone() else { return };
+        let Some(track) = self.queue.get(entry).map(|e| e.item.clone()) else { return };
+        let shared = self.shared.clone();
+        let seq = shared.play_seq.fetch_add(1, Ordering::SeqCst) + 1;
+        self.preload = None;
+        self.queue.set_current(entry);
+        self.emit_queue();
+        let quality = self.settings.quality;
+        shared.emit(Event::Loading(track.clone()));
+        tokio::spawn(async move {
+            let msg = match load(&shared, &session, seq, quality, entry, &track).await {
+                Ok(Some(prepared)) => Msg::Loaded { seq, preload: None, prepared },
+                Ok(None) => return,
+                Err(reason) => Msg::LoadFailed { seq, preload: None, entry, track, auto, reason },
+            };
+            let _ = shared.tx.send(msg);
+        });
+    }
+
+    fn loaded(&mut self, seq: u64, preload: Option<u64>, prepared: Prepared) {
+        if seq != self.shared.seq() {
+            return;
+        }
+        match preload {
+            None => {
+                let _ = self.shared.audio.send(AudioCmd::Start { seq, prepared });
+            }
+            Some(generation) => {
+                let wanted = self.preload == Some((generation, prepared.entry))
+                    && self.queue.upcoming() == Some(prepared.entry);
+                if wanted {
+                    let _ = self.shared.audio.send(AudioCmd::SetNext { seq, prepared });
+                }
+            }
+        }
+    }
+
+    fn load_failed(&mut self, seq: u64, preload: Option<u64>, entry: u64, track: TrackItem, auto: bool, reason: PlayFailure) {
+        if seq != self.shared.seq() {
+            return;
+        }
+        if preload.is_some() {
+            // It's tried again, and reported, when the current track ends.
+            tracing::info!("preloading track {}: {reason:?}", track.id);
+            if self.preload.is_some_and(|(_, e)| e == entry) {
+                self.preload = None;
+            }
+            return;
+        }
+        // A format nothing here can play fails for every track alike: skipping on would
+        // only ask TIDAL for each of them in turn.
+        let skip = auto && !matches!(reason, PlayFailure::Unsupported(_));
+        self.shared.fail(Failure::Play { track, reason });
+        if skip && self.skipped < self.queue.len() {
+            self.skipped += 1;
+            if let Some(next) = self.queue.after_current() {
+                self.play_entry(next, true);
+                return;
+            }
+        }
+        self.queue.leave_current();
+        self.emit_queue();
+        // A track still playing (one left for this) becomes the current one again.
+        let _ = self.shared.audio.send(AudioCmd::Adopt { seq });
+    }
+
+    fn now_at(&mut self, seq: u64, entry: u64) {
+        if seq != self.shared.seq() {
+            return;
+        }
+        self.skipped = 0;
+        if self.preload.is_some_and(|(_, e)| e == entry) {
+            self.preload = None;
+        }
+        if self.queue.current_id() != Some(entry) {
+            if !self.queue.set_current(entry) {
+                // Removed while it was being preloaded; it plays anyway.
+                self.queue.leave_current();
+            }
+            self.emit_queue();
+        }
+    }
+
+    fn want_next(&mut self, seq: u64) {
+        if seq != self.shared.seq() || self.preload.is_some() {
+            return;
+        }
+        let Some(entry) = self.queue.upcoming() else { return };
+        let Some(session) = self.session.clone() else { return };
+        let Some(track) = self.queue.get(entry).map(|e| e.item.clone()) else { return };
+        self.preload_gen += 1;
+        let generation = self.preload_gen;
+        self.preload = Some((generation, entry));
+        let shared = self.shared.clone();
+        let quality = self.settings.quality;
+        tracing::info!("preloading track {}", track.id);
+        tokio::spawn(async move {
+            let msg = match load(&shared, &session, seq, quality, entry, &track).await {
+                Ok(Some(prepared)) => Msg::Loaded { seq, preload: Some(generation), prepared },
+                Ok(None) => return,
+                Err(reason) => Msg::LoadFailed { seq, preload: Some(generation), entry, track, auto: true, reason },
+            };
+            let _ = shared.tx.send(msg);
+        });
+    }
+
+    fn ended(&mut self, seq: u64) {
+        if seq != self.shared.seq() {
+            return;
+        }
+        match self.queue.upcoming() {
+            Some(next) => self.play_entry(next, true),
+            None => {
+                if let Some(entry) = self.queue.current() {
+                    self.shared.emit(Event::Finished(entry.item.clone()));
+                }
+                self.queue.leave_current();
+                self.emit_queue();
+            }
+        }
+    }
+
+    /// After the queue changed: tells the front end, and forgets a preloaded track that
+    /// is no longer the one to follow.
+    fn queue_changed(&mut self) {
+        if self.preload.is_some_and(|(_, entry)| self.queue.upcoming() != Some(entry)) {
+            self.drop_preload();
+        }
+        self.emit_queue();
+    }
+
+    fn drop_preload(&mut self) {
+        self.preload = None;
+        let _ = self.shared.audio.send(AudioCmd::ClearNext);
+    }
+
+    fn emit_queue(&self) {
+        self.shared.emit(Event::Queue(QueueView {
+            rows: self.queue.entries().iter().map(|e| QueueRow { id: e.id, track: e.item.clone() }).collect(),
+            current: self.queue.current_id(),
+            shuffle: self.queue.shuffle(),
+            repeat: self.queue.repeat(),
+        }));
+    }
+
+    fn stop(&mut self) {
         self.shared.play_seq.fetch_add(1, Ordering::SeqCst);
+        self.preload = None;
         let _ = self.shared.audio.send(AudioCmd::Stop);
     }
 
@@ -500,21 +840,33 @@ async fn fresh<'a>(
     Ok(session.read().await)
 }
 
-/// Resolves a track at the best tier that works, and hands the stream to the audio thread.
+async fn container_tracks(
+    shared: &Shared,
+    session: &RwLock<Session>,
+    container: &Container,
+) -> Result<Vec<TrackItem>, String> {
+    let s = fresh(shared, session).await?;
+    let _permit = shared.throttle.acquire().await;
+    s.container_tracks(container).await.map_err(|e| e.to_string())
+}
+
+/// Resolves a track at the best tier that works and opens its stream. `None` when a newer
+/// play or a stop made it pointless.
 async fn load(
     shared: &Shared,
     session: &RwLock<Session>,
     seq: u64,
     requested: Quality,
+    entry: u64,
     track: &TrackItem,
-) -> Result<(), PlayFailure> {
-    let superseded = || shared.play_seq.load(Ordering::SeqCst) != seq;
+) -> Result<Option<Prepared>, PlayFailure> {
+    let superseded = || shared.seq() != seq;
     let s = fresh(shared, session).await.map_err(PlayFailure::Other)?;
     let mut tier = Some(requested);
     let mut unsupported = None;
     while let Some(q) = tier {
         if superseded() {
-            return Ok(());
+            return Ok(None);
         }
         let info = {
             let _permit = shared.throttle.acquire().await;
@@ -532,16 +884,9 @@ async fn load(
         match opened {
             Ok(source) => {
                 if superseded() {
-                    return Ok(());
+                    return Ok(None);
                 }
-                let _ = shared.audio.send(AudioCmd::Start {
-                    seq,
-                    source,
-                    track: track.clone(),
-                    requested,
-                    granted,
-                });
-                return Ok(());
+                return Ok(Some(Prepared { entry, track: track.clone(), source, requested, granted }));
             }
             Err(tidality_player::Error::Unsupported(what)) => {
                 tracing::info!("track {} at {q}: {what}; trying a lower tier", track.id);
@@ -611,17 +956,20 @@ fn save_session(dir: &Path, session: &Session) {
 }
 
 enum AudioCmd {
-    Start {
-        seq: u64,
-        source: Box<dyn Source>,
-        track: TrackItem,
-        requested: Quality,
-        granted: Option<Quality>,
-    },
+    Start { seq: u64, prepared: Prepared },
+    /// The track to follow the current one.
+    SetNext { seq: u64, prepared: Prepared },
+    /// Forget the track handed over to follow, if it hasn't started.
+    ClearNext,
+    /// A track asked for couldn't be loaded, and whatever still plays is now the current
+    /// one again: it carries on under `seq`, and says which entry it is.
+    Adopt { seq: u64 },
     TogglePause,
     Stop,
     Volume(f32),
     Position,
+    SeekBy(f64),
+    SeekTo(f64),
     Quit,
 }
 
@@ -633,11 +981,11 @@ struct AudioThread {
 }
 
 impl AudioThread {
-    fn spawn(sink: Arc<dyn EventSink>) -> Self {
+    fn spawn(sink: Arc<dyn EventSink>, core: mpsc::UnboundedSender<Msg>, position: Arc<AtomicU64>) -> Self {
         let (tx, rx) = std_mpsc::channel();
         let thread = std::thread::Builder::new()
             .name("audio".into())
-            .spawn(move || audio_loop(&rx, sink.as_ref()))
+            .spawn(move || Audio { sink, core, position, ..Audio::default() }.run(&rx))
             .expect("spawning the audio thread");
         Self { tx, thread }
     }
@@ -648,85 +996,246 @@ impl AudioThread {
     }
 }
 
-struct Current {
-    playback: Playback,
+/// A track's details, kept beside the playback that plays it.
+struct Meta {
+    entry: u64,
     track: TrackItem,
-    paused: bool,
+    requested: Quality,
+    granted: Option<Quality>,
 }
 
-fn audio_loop(rx: &std_mpsc::Receiver<AudioCmd>, sink: &dyn EventSink) {
-    let mut current: Option<Current> = None;
-    let mut volume = 0.5;
-    let mut latest_seq = 0;
-    loop {
-        match rx.recv_timeout(AUDIO_TICK) {
-            Ok(AudioCmd::Start { seq, source, track, requested, granted }) => {
-                if seq < latest_seq {
-                    continue;
-                }
-                latest_seq = seq;
-                // Stop the old track before the new one opens the device.
-                drop(current.take());
-                match Playback::start(source, volume) {
-                    Ok(playback) => {
-                        let f = playback.format();
-                        let o = playback.output();
-                        sink.send(Event::Playing(NowPlaying {
-                            track: track.clone(),
-                            requested,
-                            granted,
-                            format: AudioFormat {
-                                codec: f.codec.clone(),
-                                sample_rate: f.sample_rate,
-                                channels: f.channels,
-                                bits_per_sample: f.bits_per_sample,
-                            },
-                            output: AudioOutput { device: o.device_name.clone(), device_rate: o.device_rate },
-                        }));
-                        current = Some(Current { playback, track, paused: false });
-                    }
-                    Err(e) => sink.send(Event::Failed(Failure::Play {
-                        track,
-                        reason: PlayFailure::Other(e.to_string()),
-                    })),
-                }
-            }
-            Ok(AudioCmd::TogglePause) => {
-                if let Some(c) = current.as_mut() {
-                    c.paused = !c.paused;
-                    c.playback.set_paused(c.paused);
-                    sink.send(Event::Paused(c.paused));
-                }
-            }
-            Ok(AudioCmd::Stop) => {
-                if current.take().is_some() {
-                    sink.send(Event::Stopped);
-                }
-            }
-            Ok(AudioCmd::Volume(v)) => {
-                volume = v;
-                if let Some(c) = &current {
-                    c.playback.set_volume(v);
-                }
-            }
-            Ok(AudioCmd::Position) => sink.send(match &current {
-                Some(c) => Event::Position {
-                    secs: Some(c.playback.position_secs()),
-                    duration: c.playback.duration_secs(),
-                },
-                None => Event::Position { secs: None, duration: None },
-            }),
-            Ok(AudioCmd::Quit) | Err(std_mpsc::RecvTimeoutError::Disconnected) => break,
-            Err(std_mpsc::RecvTimeoutError::Timeout) => {}
+impl Meta {
+    fn of(p: &Prepared) -> Self {
+        Self { entry: p.entry, track: p.track.clone(), requested: p.requested, granted: p.granted }
+    }
+}
+
+struct Audio {
+    sink: Arc<dyn EventSink>,
+    core: mpsc::UnboundedSender<Msg>,
+    position: Arc<AtomicU64>,
+    playback: Option<Playback>,
+    current: Option<Meta>,
+    /// Handed to the playback, to follow without a gap.
+    queued: Option<Meta>,
+    /// To follow in a new output stream: its format differs.
+    fallback: Option<Prepared>,
+    /// The engine was asked for the next track.
+    asked: bool,
+    paused: bool,
+    volume: f32,
+    seq: u64,
+}
+
+impl Default for Audio {
+    fn default() -> Self {
+        Self {
+            sink: Arc::new(NoSink),
+            core: mpsc::unbounded_channel().0,
+            position: Arc::default(),
+            playback: None,
+            current: None,
+            queued: None,
+            fallback: None,
+            asked: false,
+            paused: false,
+            volume: 0.5,
+            seq: 0,
         }
-        if let Some(c) = &current {
-            if let Some(e) = c.playback.error() {
-                sink.send(Event::Failed(Failure::Audio(e)));
-                current = None;
-            } else if c.playback.is_finished() {
-                let c = current.take().expect("checked above");
-                sink.send(Event::Finished(c.track));
+    }
+}
+
+struct NoSink;
+
+impl EventSink for NoSink {
+    fn send(&self, _: Event) {}
+}
+
+impl Audio {
+    fn run(mut self, rx: &std_mpsc::Receiver<AudioCmd>) {
+        loop {
+            match rx.recv_timeout(AUDIO_TICK) {
+                Ok(AudioCmd::Start { seq, prepared }) => {
+                    if seq < self.seq {
+                        continue;
+                    }
+                    self.seq = seq;
+                    self.start(prepared);
+                }
+                Ok(AudioCmd::SetNext { seq, prepared }) => {
+                    if seq != self.seq {
+                        continue;
+                    }
+                    self.set_next(prepared);
+                }
+                Ok(AudioCmd::ClearNext) => {
+                    if let Some(p) = &self.playback
+                        && p.take_next().is_some()
+                    {
+                        self.queued = None;
+                    }
+                    self.fallback = None;
+                    self.asked = false;
+                }
+                Ok(AudioCmd::Adopt { seq }) => {
+                    if seq > self.seq
+                        && let Some(entry) = self.current.as_ref().map(|m| m.entry)
+                    {
+                        self.seq = seq;
+                        // What was lined up to follow belonged to the old order of things.
+                        if let Some(p) = &self.playback {
+                            p.take_next();
+                        }
+                        self.queued = None;
+                        self.fallback = None;
+                        self.asked = false;
+                        let _ = self.core.send(Msg::NowAt { seq, entry });
+                    }
+                }
+                Ok(AudioCmd::TogglePause) => {
+                    if let Some(p) = &self.playback {
+                        self.paused = !self.paused;
+                        p.set_paused(self.paused);
+                        self.sink.send(Event::Paused(self.paused));
+                    }
+                }
+                Ok(AudioCmd::Stop) => {
+                    // Loads still on their way are dropped by the engine, which bumped
+                    // its sequence number for the stop.
+                    if self.end().is_some() {
+                        self.sink.send(Event::Stopped);
+                    }
+                }
+                Ok(AudioCmd::Volume(v)) => {
+                    self.volume = v;
+                    if let Some(p) = &self.playback {
+                        p.set_volume(v);
+                    }
+                }
+                Ok(AudioCmd::Position) => self.sink.send(match &self.playback {
+                    Some(p) => Event::Position { secs: Some(p.position_secs()), duration: p.duration_secs() },
+                    None => Event::Position { secs: None, duration: None },
+                }),
+                Ok(AudioCmd::SeekBy(secs)) => {
+                    if let Some(p) = &self.playback {
+                        p.seek_by(secs);
+                    }
+                }
+                Ok(AudioCmd::SeekTo(secs)) => {
+                    if let Some(p) = &self.playback {
+                        p.seek_to(secs);
+                    }
+                }
+                Ok(AudioCmd::Quit) | Err(std_mpsc::RecvTimeoutError::Disconnected) => break,
+                Err(std_mpsc::RecvTimeoutError::Timeout) => {}
             }
+            self.tick();
+        }
+    }
+
+    /// A new output stream for `prepared`, replacing whatever played.
+    fn start(&mut self, prepared: Prepared) {
+        // Stop the old track before the new one opens the device.
+        self.end();
+        let meta = Meta::of(&prepared);
+        match Playback::start(prepared.source, self.volume) {
+            Ok(playback) => {
+                self.announce(&playback, &meta, false);
+                self.playback = Some(playback);
+                self.current = Some(meta);
+            }
+            Err(e) => self.sink.send(Event::Failed(Failure::Play {
+                track: meta.track,
+                reason: PlayFailure::Other(e.to_string()),
+            })),
+        }
+    }
+
+    fn set_next(&mut self, prepared: Prepared) {
+        let Some(playback) = &self.playback else {
+            return self.start(prepared);
+        };
+        let meta = Meta::of(&prepared);
+        match playback.set_next(prepared.source) {
+            Ok(()) => {
+                tracing::info!("track {} handed over to follow without a gap", meta.track.id);
+                self.queued = Some(meta);
+                self.fallback = None;
+            }
+            Err(source) => {
+                tracing::info!("track {} needs a new output stream (other format)", meta.track.id);
+                self.queued = None;
+                self.fallback = Some(Prepared { source, ..prepared });
+            }
+        }
+    }
+
+    /// Drops the playback and everything waiting to follow it. Returns what played.
+    fn end(&mut self) -> Option<Meta> {
+        self.playback = None;
+        self.queued = None;
+        self.fallback = None;
+        self.asked = false;
+        self.paused = false;
+        self.position.store(NO_POSITION, Ordering::Relaxed);
+        self.current.take()
+    }
+
+    fn announce(&self, playback: &Playback, meta: &Meta, gapless: bool) {
+        let f = playback.format();
+        let o = playback.output();
+        self.sink.send(Event::Playing(NowPlaying {
+            track: meta.track.clone(),
+            entry: meta.entry,
+            requested: meta.requested,
+            granted: meta.granted,
+            format: AudioFormat {
+                codec: f.codec,
+                sample_rate: f.sample_rate,
+                channels: f.channels,
+                bits_per_sample: f.bits_per_sample,
+            },
+            output: AudioOutput { device: o.device_name.clone(), device_rate: o.device_rate },
+            gapless,
+        }));
+        let _ = self.core.send(Msg::NowAt { seq: self.seq, entry: meta.entry });
+    }
+
+    fn tick(&mut self) {
+        let Some(playback) = &self.playback else { return };
+        if let Some(e) = playback.error() {
+            self.sink.send(Event::Failed(Failure::Audio(e)));
+            self.end();
+            return;
+        }
+        if playback.poll_transition()
+            && let Some(meta) = self.queued.take()
+        {
+            tracing::info!(
+                "track {} follows without a gap ({} underruns in this output so far)",
+                meta.track.id,
+                playback.underruns()
+            );
+            self.announce(playback, &meta, true);
+            self.current = Some(meta);
+            self.asked = false;
+        }
+        if playback.is_finished() {
+            match self.fallback.take() {
+                Some(next) => self.start(next),
+                None => {
+                    self.end();
+                    let _ = self.core.send(Msg::Ended { seq: self.seq });
+                }
+            }
+            return;
+        }
+        let position = playback.position_secs();
+        self.position.store((position * 1000.0) as u64, Ordering::Relaxed);
+        let near_end = playback.duration_secs().is_some_and(|d| d - position < PRELOAD_SECS);
+        if near_end && !self.asked && self.queued.is_none() && self.fallback.is_none() {
+            self.asked = true;
+            let _ = self.core.send(Msg::WantNext { seq: self.seq });
         }
     }
 }

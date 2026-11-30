@@ -16,7 +16,9 @@ pub use catalog::{AlbumItem, ArtistItem, Container, PlaylistItem, SearchResults,
 pub use credentials::{ClientPair, Credentials};
 pub use engine::{
     Account, AudioFormat, AudioOutput, Command, Engine, Event, EventSink, Failure, NowPlaying, PlayFailure,
+    QueueRow, QueueView,
 };
+pub use tidality_player::queue::Repeat;
 pub use quality::Quality;
 pub use session::{DeviceLogin, LoginKind, PlaybackInfo, Session, TrackSummary};
 pub use settings::Settings;
