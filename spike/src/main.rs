@@ -28,7 +28,7 @@ tidality-spike <command>
   search <query> [--session S]  List matching tracks with their tiers.
   collection [--session S]     Count the collection's tracks, albums, artists, playlists.
   write-test [--session S]     CHANGES THE ACCOUNT: favorites a track and takes it out,
-                               makes a playlist "Tidality test", edits and deletes it.
+                               makes a playlist \"Tidality test\", edits and deletes it.
   resolve <track-id> [--session S] [--dump DIR]
                                Request all four tiers and report what TIDAL returns.
   play <track-id> <tier> [--session S] [--volume V] [--script SCRIPT] [--seconds N]
