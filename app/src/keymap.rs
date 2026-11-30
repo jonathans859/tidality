@@ -32,12 +32,16 @@ pub enum Action {
     BackLong,
     VolumeUp,
     VolumeDown,
+    VolumeUpLittle,
+    VolumeDownLittle,
     SayTime,
     Shuffle,
     Repeat,
     AddToQueue,
     PlayNext,
     GoToQueue,
+    GoToCollection,
+    RefreshCollection,
     ShowTracks,
     ShowAlbums,
     ShowArtists,
@@ -49,10 +53,6 @@ pub enum Action {
     AddToPlaylist,
     GoToAlbum,
     GoToArtist,
-    ShowMyTracks,
-    ShowMyAlbums,
-    ShowMyArtists,
-    ShowMyPlaylists,
 }
 
 /// Which tab of the dialog, and which keymap.
@@ -80,12 +80,16 @@ impl Action {
         Action::BackLong,
         Action::VolumeUp,
         Action::VolumeDown,
+        Action::VolumeUpLittle,
+        Action::VolumeDownLittle,
         Action::SayTime,
         Action::Shuffle,
         Action::Repeat,
         Action::AddToQueue,
         Action::PlayNext,
         Action::GoToQueue,
+        Action::GoToCollection,
+        Action::RefreshCollection,
         Action::ShowTracks,
         Action::ShowAlbums,
         Action::ShowArtists,
@@ -97,14 +101,10 @@ impl Action {
         Action::AddToPlaylist,
         Action::GoToAlbum,
         Action::GoToArtist,
-        Action::ShowMyTracks,
-        Action::ShowMyAlbums,
-        Action::ShowMyArtists,
-        Action::ShowMyPlaylists,
     ];
 
     /// Those that can work from other programs: playback only.
-    pub const GLOBAL: [Action; 10] = [
+    pub const GLOBAL: [Action; 12] = [
         Action::PlayPause,
         Action::Stop,
         Action::Next,
@@ -115,6 +115,8 @@ impl Action {
         Action::BackLong,
         Action::VolumeUp,
         Action::VolumeDown,
+        Action::VolumeUpLittle,
+        Action::VolumeDownLittle,
     ];
 
     /// The name in `shortcuts.json`. Never change one: saved overrides would be lost.
@@ -130,12 +132,16 @@ impl Action {
             Action::BackLong => "back_long",
             Action::VolumeUp => "volume_up",
             Action::VolumeDown => "volume_down",
+            Action::VolumeUpLittle => "volume_up_little",
+            Action::VolumeDownLittle => "volume_down_little",
             Action::SayTime => "say_time",
             Action::Shuffle => "shuffle",
             Action::Repeat => "repeat",
             Action::AddToQueue => "add_to_queue",
             Action::PlayNext => "play_next",
             Action::GoToQueue => "go_to_queue",
+            Action::GoToCollection => "go_to_collection",
+            Action::RefreshCollection => "refresh_collection",
             Action::ShowTracks => "show_tracks",
             Action::ShowAlbums => "show_albums",
             Action::ShowArtists => "show_artists",
@@ -147,10 +153,6 @@ impl Action {
             Action::AddToPlaylist => "add_to_playlist",
             Action::GoToAlbum => "go_to_album",
             Action::GoToArtist => "go_to_artist",
-            Action::ShowMyTracks => "show_my_tracks",
-            Action::ShowMyAlbums => "show_my_albums",
-            Action::ShowMyArtists => "show_my_artists",
-            Action::ShowMyPlaylists => "show_my_playlists",
         }
     }
 
@@ -171,6 +173,8 @@ impl Action {
             Action::BackLong => "Back 30 s&econds",
             Action::VolumeUp => "Volume &up",
             Action::VolumeDown => "Volume &down",
+            Action::VolumeUpLittle => "Volume up a l&ittle",
+            Action::VolumeDownLittle => "Volume do&wn a little",
             Action::SayTime => "Say &time",
             Action::Shuffle => "S&huffle",
             // Shows the setting; the UI relabels it.
@@ -178,6 +182,8 @@ impl Action {
             Action::AddToQueue => "&Add to the queue",
             Action::PlayNext => "&Play next",
             Action::GoToQueue => "&Go to the queue",
+            Action::GoToCollection => "&My collection",
+            Action::RefreshCollection => "R&efresh my collection",
             Action::ShowTracks => "&Tracks",
             Action::ShowAlbums => "&Albums",
             Action::ShowArtists => "A&rtists",
@@ -185,14 +191,10 @@ impl Action {
             Action::GoBack => "&Back",
             Action::GoToSearch => "&Search",
             Action::AddToCollection => "Add to my &collection",
-            Action::RemoveFromCollection => "&Remove from my collection",
-            Action::AddToPlaylist => "Add to &playlist\u{2026}",
+            Action::RemoveFromCollection => "Re&move from my collection",
+            Action::AddToPlaylist => "Add to p&laylist\u{2026}",
             Action::GoToAlbum => "Go to a&lbum",
-            Action::GoToArtist => "Go to a&rtist",
-            Action::ShowMyTracks => "My &tracks",
-            Action::ShowMyAlbums => "My &albums",
-            Action::ShowMyArtists => "My a&rtists",
-            Action::ShowMyPlaylists => "My &playlists",
+            Action::GoToArtist => "Go to art&ist",
         }
     }
 
@@ -207,6 +209,8 @@ impl Action {
             Action::ForwardLong => "Skip 30 seconds ahead",
             Action::BackLong => "Go 30 seconds back",
             Action::VolumeUp => "Make playback louder",
+            Action::VolumeUpLittle => "Make playback a little louder",
+            Action::VolumeDownLittle => "Make playback a little quieter",
             Action::VolumeDown => "Make playback quieter",
             Action::SayTime => "Say how far into the track playback is",
             Action::Shuffle => "Play the rest of the queue in a random order",
@@ -214,6 +218,8 @@ impl Action {
             Action::AddToQueue => "Add the selected result to the end of the queue",
             Action::PlayNext => "Play the selected result after the current track",
             Action::GoToQueue => "Go to the queue",
+            Action::GoToCollection => "Show your TIDAL collection, and go to the list",
+            Action::RefreshCollection => "Load the part of your collection shown again from TIDAL",
             Action::ShowTracks | Action::ShowAlbums | Action::ShowArtists | Action::ShowPlaylists => {
                 crate::strings::MENU_KIND_HELP
             }
@@ -224,9 +230,6 @@ impl Action {
             Action::AddToPlaylist => "Add the selected track, album or playlist to one of your playlists",
             Action::GoToAlbum => "Open the album the selected track is on",
             Action::GoToArtist => "Open the top tracks of the selected item's artist",
-            Action::ShowMyTracks | Action::ShowMyAlbums | Action::ShowMyArtists | Action::ShowMyPlaylists => {
-                crate::strings::MENU_MY_HELP
-            }
         }
     }
 
@@ -257,12 +260,18 @@ impl Action {
                 Action::BackLong => "Alt+Shift+Left",
                 Action::VolumeUp => "Ctrl+Up",
                 Action::VolumeDown => "Ctrl+Down",
+                // Not Ctrl+Shift, as for seeking; Alt+Shift+Left and Right seek further.
+                Action::VolumeUpLittle => "Alt+Shift+Up",
+                Action::VolumeDownLittle => "Alt+Shift+Down",
                 Action::SayTime => "Ctrl+T",
                 Action::Shuffle => "Ctrl+S",
                 Action::Repeat => "Ctrl+R",
                 Action::AddToQueue => "Shift+Enter",
                 Action::PlayNext => "Ctrl+Enter",
                 Action::GoToQueue => "Ctrl+U",
+                // As Home in a browser.
+                Action::GoToCollection => "Alt+Home",
+                Action::RefreshCollection => "F5",
                 Action::ShowTracks => "Ctrl+1",
                 Action::ShowAlbums => "Ctrl+2",
                 Action::ShowArtists => "Ctrl+3",
@@ -274,10 +283,6 @@ impl Action {
                 Action::AddToPlaylist => "Ctrl+Shift+P",
                 Action::GoToAlbum => "Ctrl+Shift+A",
                 Action::GoToArtist => "Ctrl+Shift+R",
-                Action::ShowMyTracks => "Ctrl+Shift+1",
-                Action::ShowMyAlbums => "Ctrl+Shift+2",
-                Action::ShowMyArtists => "Ctrl+Shift+3",
-                Action::ShowMyPlaylists => "Ctrl+Shift+4",
             },
             // Ctrl+Alt+Shift: NVDA and JAWS use Ctrl+Alt+arrows for tables.
             Scope::Global => match self {

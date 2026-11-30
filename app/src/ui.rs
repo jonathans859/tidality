@@ -9,7 +9,7 @@
 mod items;
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -38,7 +38,9 @@ const ID_QUALITY: i32 = ID_HIGHEST + 30;
 /// One id per action from here, in `Action::ALL` order.
 const ID_ACTION: i32 = ID_HIGHEST + 100;
 
-const VOLUME_STEP: f32 = 0.05;
+/// Volume steps, in percent.
+const VOLUME_STEP: i32 = 5;
+const VOLUME_STEP_LITTLE: i32 = 1;
 const SEEK_SHORT: f64 = 5.0;
 const SEEK_LONG: f64 = 30.0;
 const PAD: i32 = 6;
@@ -85,6 +87,24 @@ impl Kind {
         self as usize
     }
 
+    fn collection(self) -> CollectionKind {
+        match self {
+            Kind::Tracks => CollectionKind::Tracks,
+            Kind::Albums => CollectionKind::Albums,
+            Kind::Artists => CollectionKind::Artists,
+            Kind::Playlists => CollectionKind::Playlists,
+        }
+    }
+
+    fn of(kind: CollectionKind) -> Kind {
+        match kind {
+            CollectionKind::Tracks => Kind::Tracks,
+            CollectionKind::Albums => Kind::Albums,
+            CollectionKind::Artists => Kind::Artists,
+            CollectionKind::Playlists => Kind::Playlists,
+        }
+    }
+
     fn action(self) -> Action {
         match self {
             Kind::Tracks => Action::ShowTracks,
@@ -119,10 +139,13 @@ enum Login {
 
 /// What the results list shows.
 enum Screen {
+    /// The user's collection, of the kind in `State::collection_kind`. Always at the
+    /// bottom of the stack.
+    Collection,
+    /// The search results, of the kind in `State::kind`.
     Search,
     /// `positions[i]`: where `tracks[i]` is in the container.
     Container { container: Container, tracks: Vec<TrackItem>, positions: Vec<usize> },
-    Collection { kind: CollectionKind, listing: Listing },
 }
 
 struct Place {
@@ -174,8 +197,14 @@ struct State {
     view: View,
     login: Login,
     results: Option<SearchResults>,
+    /// Which kind of search result is shown.
     kind: Kind,
-    /// Never empty: the search results are at the bottom.
+    /// Which part of the collection is shown.
+    collection_kind: Kind,
+    /// The parts of the collection listed so far, kept until they change.
+    collection: HashMap<CollectionKind, Listing>,
+    collection_loading: HashSet<CollectionKind>,
+    /// Never empty: the collection is at the bottom, the search results (if any) above it.
     stack: Vec<Place>,
     /// The list's rows stand for items (not a "nothing found" line).
     rows_are_items: bool,
@@ -260,7 +289,10 @@ fn build(config_dir: PathBuf) {
         login: Login::Idle,
         results: None,
         kind: Kind::Tracks,
-        stack: vec![Place { screen: Screen::Search, selection: 0 }],
+        collection_kind: Kind::Tracks,
+        collection: HashMap::new(),
+        collection_loading: HashSet::new(),
+        stack: vec![Place { screen: Screen::Collection, selection: 0 }],
         rows_are_items: false,
         next_request: 0,
         search_request: None,
@@ -335,7 +367,7 @@ fn menu_bar(keymap: &Keymap) -> MenuBar {
         &[Action::PlayPause, Action::Stop][..],
         &[Action::Next, Action::Previous],
         &[Action::Forward, Action::Back, Action::ForwardLong, Action::BackLong],
-        &[Action::VolumeUp, Action::VolumeDown, Action::SayTime],
+        &[Action::VolumeUp, Action::VolumeDown, Action::VolumeUpLittle, Action::VolumeDownLittle, Action::SayTime],
     ] {
         for a in group {
             add(&playback, *a, ItemKind::Normal);
@@ -350,6 +382,10 @@ fn menu_bar(keymap: &Keymap) -> MenuBar {
         quality = quality.append_radio_item(ID_QUALITY + i as i32, s::quality_menu_label(q), s::MENU_QUALITY_HELP);
     }
     playback.append_submenu(quality.build(), s::MENU_QUALITY, s::MENU_QUALITY_HELP);
+    playback.append_separator();
+    for a in [Action::AddToCollection, Action::RemoveFromCollection, Action::AddToPlaylist] {
+        add(&playback, a, ItemKind::Normal);
+    }
 
     let queue = Menu::builder().build();
     add(&queue, Action::AddToQueue, ItemKind::Normal);
@@ -359,6 +395,9 @@ fn menu_bar(keymap: &Keymap) -> MenuBar {
     queue.append(ID_CLEAR_QUEUE, s::MENU_CLEAR_QUEUE, s::MENU_CLEAR_QUEUE_HELP, ItemKind::Normal);
 
     let view = Menu::builder().build();
+    add(&view, Action::GoToCollection, ItemKind::Normal);
+    add(&view, Action::RefreshCollection, ItemKind::Normal);
+    view.append_separator();
     for kind in Kind::ALL {
         add(&view, kind.action(), ItemKind::Radio);
     }
@@ -369,21 +408,12 @@ fn menu_bar(keymap: &Keymap) -> MenuBar {
     add(&view, Action::GoToAlbum, ItemKind::Normal);
     add(&view, Action::GoToArtist, ItemKind::Normal);
 
-    let collection = Menu::builder().build();
-    for a in [Action::ShowMyTracks, Action::ShowMyAlbums, Action::ShowMyArtists, Action::ShowMyPlaylists] {
-        add(&collection, a, ItemKind::Normal);
-    }
-    collection.append_separator();
-    for a in [Action::AddToCollection, Action::RemoveFromCollection, Action::AddToPlaylist] {
-        add(&collection, a, ItemKind::Normal);
-    }
 
     MenuBar::builder()
         .append(app, s::MENU_APP)
         .append(playback, s::MENU_PLAYBACK)
         .append(queue, s::MENU_QUEUE)
         .append(view, s::MENU_VIEW)
-        .append(collection, s::MENU_COLLECTION)
         .build()
 }
 
@@ -876,8 +906,10 @@ fn act(ui: &Ui, state: &Rc<RefCell<State>>, action: Action) {
         Action::Back => seek(ui, state, -SEEK_SHORT),
         Action::ForwardLong => seek(ui, state, SEEK_LONG),
         Action::BackLong => seek(ui, state, -SEEK_LONG),
-        Action::VolumeUp => change_volume(ui, state, VOLUME_STEP),
-        Action::VolumeDown => change_volume(ui, state, -VOLUME_STEP),
+        Action::VolumeUp => change_volume(ui, state, VOLUME_STEP, true),
+        Action::VolumeDown => change_volume(ui, state, VOLUME_STEP, false),
+        Action::VolumeUpLittle => change_volume(ui, state, VOLUME_STEP_LITTLE, true),
+        Action::VolumeDownLittle => change_volume(ui, state, VOLUME_STEP_LITTLE, false),
         Action::SayTime => {
             let st = state.borrow();
             if st.now.is_some() {
@@ -935,10 +967,8 @@ fn act(ui: &Ui, state: &Rc<RefCell<State>>, action: Action) {
         | Action::AddToPlaylist
         | Action::GoToAlbum
         | Action::GoToArtist
-        | Action::ShowMyTracks
-        | Action::ShowMyAlbums
-        | Action::ShowMyArtists
-        | Action::ShowMyPlaylists => {}
+        | Action::GoToCollection
+        | Action::RefreshCollection => {}
     }
 }
 
@@ -1010,6 +1040,7 @@ fn handle(ui: &Ui, state: &Rc<RefCell<State>>, event: CoreEvent) {
         }
         CoreEvent::Ready { settings, account } => {
             let mut st = state.borrow_mut();
+            st.collection_kind = Kind::of(settings.collection_kind);
             st.volume = settings.volume;
             st.quality = settings.quality;
             st.queue.shuffle = settings.shuffle;
@@ -1023,8 +1054,10 @@ fn handle(ui: &Ui, state: &Rc<RefCell<State>>, event: CoreEvent) {
                 Some(a) => {
                     st.view = View::Main;
                     apply_view(ui, &st);
+                    let kind = st.collection_kind.collection();
+                    items::load_collection(&mut st, kind);
                     fill_list(ui, &mut st);
-                    ui.search.set_focus();
+                    ui.results.set_focus();
                     drop(st);
                     say(ui, &s::logged_in(a.username.as_deref(), a.subscription.as_deref(), a.kind), None);
                 }
@@ -1076,9 +1109,11 @@ fn handle(ui: &Ui, state: &Rc<RefCell<State>>, event: CoreEvent) {
             st.view = View::Main;
             st.login = Login::Idle;
             st.login_url.clear();
-            ui.search.set_focus();
             apply_view(ui, &st);
+            let kind = st.collection_kind.collection();
+            items::load_collection(&mut st, kind);
             fill_list(ui, &mut st);
+            ui.results.set_focus();
             drop(st);
             say(ui, &s::logged_in(a.username.as_deref(), a.subscription.as_deref(), a.kind), Some(Priority::Medium));
         }
@@ -1088,6 +1123,8 @@ fn handle(ui: &Ui, state: &Rc<RefCell<State>>, event: CoreEvent) {
             st.login = Login::Idle;
             st.results = None;
             st.stack.truncate(1);
+            st.collection.clear();
+            st.collection_loading.clear();
             st.favorites.clear();
             st.pending_playlist_add = None;
             st.now = None;
@@ -1110,7 +1147,7 @@ fn handle(ui: &Ui, state: &Rc<RefCell<State>>, event: CoreEvent) {
             st.search_request = None;
             let summary = s::search_done(&results);
             st.results = Some(results);
-            st.stack.clear();
+            st.stack.truncate(1);
             st.stack.push(Place { screen: Screen::Search, selection: 0 });
             fill_list(ui, &mut st);
             drop(st);
@@ -1128,15 +1165,17 @@ fn handle(ui: &Ui, state: &Rc<RefCell<State>>, event: CoreEvent) {
             drop(st);
             say(ui, &summary, Some(Priority::Low));
         }
-        CoreEvent::CollectionOpened { request, kind, listing } => {
-            items::collection_opened(ui, state, request, kind, listing);
-        }
+        CoreEvent::CollectionOpened { kind, listing, .. } => items::collection_opened(ui, state, kind, listing),
         CoreEvent::FavoriteSet { item, on } => items::favorite_set(ui, state, item, on),
         CoreEvent::OwnPlaylists(playlists) => items::own_playlists(ui, state, playlists),
         CoreEvent::AddedToPlaylist { playlist, count, .. } => {
+            items::playlists_changed(state);
             say(ui, &s::added_to_playlist(&playlist, count), Some(Priority::Medium));
         }
-        CoreEvent::PlaylistCreated(playlist) => say(ui, &s::playlist_created(&playlist), Some(Priority::Low)),
+        CoreEvent::PlaylistCreated(playlist) => {
+            items::playlists_changed(state);
+            say(ui, &s::playlist_created(&playlist), Some(Priority::Low));
+        }
         CoreEvent::RemovedFromPlaylist { playlist, index, .. } => {
             items::removed_from_playlist(ui, state, &playlist, index);
         }
@@ -1266,6 +1305,12 @@ fn failed(ui: &Ui, state: &Rc<RefCell<State>>, failure: &Failure) {
             st.open_request = None;
             st.pending_playlist_add = None;
         }
+        Failure::OpenCollection { kind, .. } => {
+            st.collection_loading.remove(kind);
+            if matches!(st.top().screen, Screen::Collection) {
+                fill_list(ui, &mut st);
+            }
+        }
         Failure::Play { .. } => st.loading = false,
         Failure::Audio(_) => {
             drop(st);
@@ -1325,17 +1370,35 @@ fn set_kind(ui: &Ui, state: &Rc<RefCell<State>>, kind: Kind) {
     if st.view != View::Main {
         return;
     }
-    st.kind = kind;
-    st.stack.truncate(1);
-    if let Some(top) = st.stack.last_mut() {
-        top.selection = 0;
-    }
+    // From an album or playlist, back to the list of four kinds it was opened from.
+    let base = st.stack.iter().rposition(|p| matches!(p.screen, Screen::Search | Screen::Collection)).unwrap_or(0);
+    st.stack.truncate(base + 1);
+    st.stack[base].selection = 0;
     st.open_request = None;
-    ui.kind.set_selection(kind.index() as u32);
-    if let Some(bar) = ui.frame.get_menu_bar() {
-        bar.check_item(action_id(kind.action()), true);
+    let mut loading = None;
+    if matches!(st.stack[base].screen, Screen::Collection) {
+        st.collection_kind = kind;
+        st.send(Command::SetCollectionKind(kind.collection()));
+        if items::load_collection(&mut st, kind.collection()) {
+            loading = Some(kind.collection());
+        }
+    } else {
+        st.kind = kind;
     }
     fill_list(ui, &mut st);
+    drop(st);
+    if let Some(kind) = loading {
+        say(ui, s::collection_opening(kind), None);
+    }
+}
+
+/// The kind the Show box and the View menu say: of the collection or the search results
+/// at or below the list shown.
+fn shown_kind(st: &State) -> Kind {
+    match st.stack.iter().rev().find(|p| matches!(p.screen, Screen::Search | Screen::Collection)) {
+        Some(Place { screen: Screen::Search, .. }) => st.kind,
+        _ => st.collection_kind,
+    }
 }
 
 fn go_back(ui: &Ui, state: &Rc<RefCell<State>>) {
@@ -1352,6 +1415,11 @@ fn go_back(ui: &Ui, state: &Rc<RefCell<State>>) {
 
 /// Fills the results list from the screen on top of the stack.
 fn fill_list(ui: &Ui, st: &mut State) {
+    let kind = shown_kind(st);
+    ui.kind.set_selection(kind.index() as u32);
+    if let Some(bar) = ui.frame.get_menu_bar() {
+        bar.check_item(action_id(kind.action()), true);
+    }
     let (label, rows, items): (String, Vec<String>, bool) = match &st.top().screen {
         Screen::Search => {
             let label = s::results_label(st.kind.index());
@@ -1374,15 +1442,28 @@ fn fill_list(ui: &Ui, st: &mut State) {
             let label = s::container_label(container);
             if rows.is_empty() { (label, vec![s::EMPTY_CONTAINER.to_owned()], false) } else { (label, rows, true) }
         }
-        Screen::Collection { kind, listing } => {
-            let rows: Vec<String> = match listing {
-                Listing::Tracks(v) => v.iter().map(|t| s::track_row(t, false)).collect(),
-                Listing::Albums(v) => v.iter().map(s::album_row).collect(),
-                Listing::Artists(v) => v.iter().map(s::artist_row).collect(),
-                Listing::Playlists(v) => v.iter().map(s::playlist_row).collect(),
-            };
-            let label = s::collection_label(*kind).to_owned();
-            if rows.is_empty() { (label, vec![s::collection_empty(*kind).to_owned()], false) } else { (label, rows, true) }
+        Screen::Collection => {
+            let kind = st.collection_kind.collection();
+            let label = s::collection_label(kind).to_owned();
+            match st.collection.get(&kind) {
+                Some(listing) => {
+                    let rows: Vec<String> = match listing {
+                        Listing::Tracks(v) => v.iter().map(|t| s::track_row(t, false)).collect(),
+                        Listing::Albums(v) => v.iter().map(s::album_row).collect(),
+                        Listing::Artists(v) => v.iter().map(s::artist_row).collect(),
+                        Listing::Playlists(v) => v.iter().map(s::playlist_row).collect(),
+                    };
+                    if rows.is_empty() {
+                        (label, vec![s::collection_empty(kind).to_owned()], false)
+                    } else {
+                        (label, rows, true)
+                    }
+                }
+                None if st.collection_loading.contains(&kind) => {
+                    (label, vec![s::collection_opening(kind).to_owned()], false)
+                }
+                None => (label, vec![s::COLLECTION_NOT_LOADED.to_owned()], false),
+            }
         }
     };
     st.rows_are_items = items;
@@ -1461,15 +1542,21 @@ fn seek(ui: &Ui, state: &Rc<RefCell<State>>, secs: f64) {
     }
 }
 
-fn change_volume(ui: &Ui, state: &Rc<RefCell<State>>, delta: f32) {
+fn change_volume(ui: &Ui, state: &Rc<RefCell<State>>, step: i32, up: bool) {
     let mut st = state.borrow_mut();
-    // Whole steps, so repeated changes don't drift.
-    let steps = ((st.volume + delta) / VOLUME_STEP).round();
-    let v = (steps * VOLUME_STEP).clamp(0.0, 1.0);
+    let v = next_volume(st.volume, step, up);
     st.volume = v;
     st.send(Command::SetVolume(v));
     drop(st);
     say(ui, &s::volume(v), Some(Priority::Medium));
+}
+
+/// The next whole step up or down: from 37% by 5, that's 40% or 35%. Whole percents,
+/// so repeated changes don't drift.
+fn next_volume(volume: f32, step: i32, up: bool) -> f32 {
+    let now = (volume * 100.0).round() as i32;
+    let next = if up { (now / step + 1) * step } else { ((now + step - 1) / step - 1) * step };
+    next.clamp(0, 100) as f32 / 100.0
 }
 
 fn copy_text(text: &str) -> bool {
@@ -1481,4 +1568,20 @@ fn copy_text(text: &str) -> bool {
     let ok = clipboard.set_data(&mut data);
     clipboard.close();
     ok
+}
+
+#[cfg(test)]
+mod tests {
+    use super::next_volume;
+
+    #[test]
+    fn volume_steps_land_on_whole_steps() {
+        assert_eq!(next_volume(0.37, 5, true), 0.40);
+        assert_eq!(next_volume(0.37, 5, false), 0.35);
+        assert_eq!(next_volume(0.40, 5, true), 0.45);
+        assert_eq!(next_volume(0.40, 5, false), 0.35);
+        assert_eq!(next_volume(0.37, 1, true), 0.38);
+        assert_eq!(next_volume(0.0, 1, false), 0.0);
+        assert_eq!(next_volume(1.0, 5, true), 1.0);
+    }
 }

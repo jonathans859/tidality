@@ -149,7 +149,7 @@ pub(super) fn listed_item(ui: &Ui, st: &State) -> Option<Item> {
     let track = |tracks: &Vec<TrackItem>| (index < tracks.len()).then(|| Item::Track { tracks: tracks.clone(), index });
     match &st.top().screen {
         Screen::Container { tracks, .. } => track(tracks),
-        Screen::Collection { listing, .. } => match listing {
+        Screen::Collection => match st.collection.get(&st.collection_kind.collection())? {
             Listing::Tracks(t) => track(t),
             Listing::Albums(a) => a.get(index).cloned().map(Item::Album),
             Listing::Artists(a) => a.get(index).cloned().map(Item::Artist),
@@ -340,22 +340,61 @@ pub(super) fn open_container(ui: &Ui, state: &Rc<RefCell<State>>, container: Con
     say(ui, &text, None);
 }
 
-pub(super) fn open_collection(ui: &Ui, state: &Rc<RefCell<State>>, kind: CollectionKind) {
-    let mut st = state.borrow_mut();
+/// Asks for a part of the collection, unless it's listed or on its way. Returns whether
+/// it was asked for.
+pub(super) fn load_collection(st: &mut State, kind: CollectionKind) -> bool {
+    if st.collection.contains_key(&kind) || !st.collection_loading.insert(kind) {
+        return false;
+    }
     let request = st.request_id();
-    st.open_request = Some(request);
     st.send(Command::OpenCollection { request, kind });
+    true
+}
+
+/// "My collection": back to the bottom of the stack, onto the list.
+fn go_to_collection(ui: &Ui, state: &Rc<RefCell<State>>, reload: bool) {
+    let mut st = state.borrow_mut();
+    st.stack.truncate(1);
+    st.open_request = None;
+    let kind = st.collection_kind.collection();
+    if reload {
+        // What's shown stays until the new list is in.
+        st.collection_loading.remove(&kind);
+        let listed = st.collection.remove(&kind);
+        load_collection(&mut st, kind);
+        if let Some(listed) = listed {
+            st.collection.insert(kind, listed);
+        }
+    } else {
+        load_collection(&mut st, kind);
+    }
+    let loading = st.collection_loading.contains(&kind);
+    fill_list(ui, &mut st);
     drop(st);
-    say(ui, s::collection_opening(kind), None);
+    ui.results.set_focus();
+    if loading {
+        say(ui, s::collection_opening(kind), None);
+    }
+}
+
+/// A playlist's tracks changed, or there's a new one: the playlists listed are out of
+/// date. Unless they're showing, they're asked for again when next shown.
+pub(super) fn playlists_changed(state: &Rc<RefCell<State>>) {
+    let mut st = state.borrow_mut();
+    if !shows_collection(&st, CollectionKind::Playlists) {
+        st.collection.remove(&CollectionKind::Playlists);
+    }
+}
+
+fn shows_collection(st: &State, kind: CollectionKind) -> bool {
+    matches!(st.top().screen, Screen::Collection) && st.collection_kind.collection() == kind
 }
 
 /// The collection and playlist commands of the keymap. Returns whether `action` was one.
 pub(super) fn act(ui: &Ui, state: &Rc<RefCell<State>>, action: Action) -> bool {
     match action {
-        Action::ShowMyTracks => open_collection(ui, state, CollectionKind::Tracks),
-        Action::ShowMyAlbums => open_collection(ui, state, CollectionKind::Albums),
-        Action::ShowMyArtists => open_collection(ui, state, CollectionKind::Artists),
-        Action::ShowMyPlaylists => open_collection(ui, state, CollectionKind::Playlists),
+        Action::GoToCollection => go_to_collection(ui, state, false),
+        Action::RefreshCollection => go_to_collection(ui, state, true),
         Action::AddToCollection | Action::RemoveFromCollection => {
             let st = state.borrow();
             let Some(item) = focused_item(ui, &st) else {
@@ -433,7 +472,7 @@ pub(super) fn remove_listed(ui: &Ui, state: &Rc<RefCell<State>>) {
     let st = state.borrow();
     let Some(item) = listed_item(ui, &st) else { return };
     match &st.top().screen {
-        Screen::Collection { .. } => {
+        Screen::Collection => {
             if let Some(fav) = item.favorite() {
                 st.send(Command::SetFavorite { item: fav, on: false });
             }
@@ -499,25 +538,29 @@ fn choose_playlist(ui: &Ui, state: &Rc<RefCell<State>>, playlists: Vec<PlaylistI
     }
 }
 
-/// The collection changed: the known favorites follow, and a collection list showing it
-/// loses the row.
+/// The collection changed: the known favorites follow, and so does its list. A removed
+/// item loses its row; an added one is listed when that list is next asked for.
 pub(super) fn favorite_set(ui: &Ui, state: &Rc<RefCell<State>>, item: Favorite, on: bool) {
     let mut st = state.borrow_mut();
+    let kind = item.kind();
+    let shown = shows_collection(&st, kind);
     if on {
-        st.favorites.insert(item.clone());
+        st.favorites.insert(item);
+        if !shown {
+            st.collection.remove(&kind);
+        }
     } else {
         st.favorites.remove(&item);
-        let shown = matches!(&st.top().screen, Screen::Collection { kind, .. } if *kind == item.kind());
-        if shown {
-            if let Some(Place { screen: Screen::Collection { listing, .. }, .. }) = st.stack.last_mut() {
-                match (listing, &item) {
-                    (Listing::Tracks(v), Favorite::Track(id)) => v.retain(|t| t.id != *id),
-                    (Listing::Albums(v), Favorite::Album(id)) => v.retain(|a| a.id != *id),
-                    (Listing::Artists(v), Favorite::Artist(id)) => v.retain(|a| a.id != *id),
-                    (Listing::Playlists(v), Favorite::Playlist(id)) => v.retain(|p| p.uuid != *id),
-                    _ => {}
-                }
+        if let Some(listing) = st.collection.get_mut(&kind) {
+            match (listing, &item) {
+                (Listing::Tracks(v), Favorite::Track(id)) => v.retain(|t| t.id != *id),
+                (Listing::Albums(v), Favorite::Album(id)) => v.retain(|a| a.id != *id),
+                (Listing::Artists(v), Favorite::Artist(id)) => v.retain(|a| a.id != *id),
+                (Listing::Playlists(v), Favorite::Playlist(id)) => v.retain(|p| p.uuid != *id),
+                _ => {}
             }
+        }
+        if shown {
             fill_list(ui, &mut st);
         }
     }
@@ -525,14 +568,14 @@ pub(super) fn favorite_set(ui: &Ui, state: &Rc<RefCell<State>>, item: Favorite, 
     say(ui, s::favorite_set(on), Some(Priority::Medium));
 }
 
-/// A collection list arrived: it shows on top, and what it holds is known to be in the
-/// collection.
-pub(super) fn collection_opened(ui: &Ui, state: &Rc<RefCell<State>>, request: u64, kind: CollectionKind, listing: Listing) {
+/// A part of the collection arrived: it's kept, shown if it's the part showing, and what
+/// it holds is known to be in the collection.
+pub(super) fn collection_opened(ui: &Ui, state: &Rc<RefCell<State>>, kind: CollectionKind, listing: Listing) {
     let mut st = state.borrow_mut();
-    if st.open_request != Some(request) {
+    if !st.collection_loading.remove(&kind) {
+        // Logged out meanwhile, or superseded.
         return;
     }
-    st.open_request = None;
     st.favorites.retain(|f| f.kind() != kind);
     let known: Vec<Favorite> = match &listing {
         Listing::Tracks(v) => v.iter().map(|t| Favorite::Track(t.id)).collect(),
@@ -542,7 +585,10 @@ pub(super) fn collection_opened(ui: &Ui, state: &Rc<RefCell<State>>, request: u6
     };
     st.favorites.extend(known);
     let summary = s::collection_opened(kind, listing.len());
-    st.stack.push(Place { screen: Screen::Collection { kind, listing }, selection: 0 });
+    st.collection.insert(kind, listing);
+    if !shows_collection(&st, kind) {
+        return;
+    }
     fill_list(ui, &mut st);
     drop(st);
     say(ui, &summary, Some(Priority::Low));
@@ -564,5 +610,6 @@ pub(super) fn removed_from_playlist(ui: &Ui, state: &Rc<RefCell<State>>, playlis
         fill_list(ui, &mut st);
     }
     drop(st);
+    playlists_changed(state);
     say(ui, &s::removed_from_playlist(playlist), Some(Priority::Medium));
 }

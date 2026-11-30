@@ -18,16 +18,14 @@ pub const MENU_LOG_OUT: &str = "Log &out";
 pub const MENU_LOG_OUT_HELP: &str = "Forget this TIDAL login and log in again";
 pub const MENU_EXIT: &str = "E&xit\tCtrl+Q";
 pub const MENU_EXIT_HELP: &str = "Stop playback and close Tidality";
-pub const MENU_PLAYBACK: &str = "&Playback";
+pub const MENU_PLAYBACK: &str = "&Player";
 pub const MENU_QUALITY: &str = "&Quality";
 pub const MENU_QUALITY_HELP: &str = "The tier to ask TIDAL for first";
 pub const MENU_QUEUE: &str = "&Queue";
 pub const MENU_CLEAR_QUEUE: &str = "&Clear the queue";
 pub const MENU_CLEAR_QUEUE_HELP: &str = "Remove every track from the queue but the one playing";
 pub const MENU_VIEW: &str = "&View";
-pub const MENU_KIND_HELP: &str = "Show this kind of search result";
-pub const MENU_COLLECTION: &str = "&Collection";
-pub const MENU_MY_HELP: &str = "Open this part of your collection";
+pub const MENU_KIND_HELP: &str = "Show this kind of item, in your collection or the search results";
 
 // Context menus. Items that are also commands take their labels from the keymap.
 pub const CTX_PLAY_FROM_HERE: &str = "&Play from here";
@@ -36,7 +34,7 @@ pub const CTX_OPEN: &str = "&Open";
 pub const CTX_OPEN_ARTIST: &str = "&Open top tracks";
 pub const CTX_REMOVE_FROM_QUEUE: &str = "&Remove from the queue";
 pub const CTX_REMOVE_FROM_PLAYLIST: &str = "&Remove from this playlist";
-pub const CTX_ARTISTS: &str = "Go to a&rtist";
+pub const CTX_ARTISTS: &str = "Go to art&ist";
 
 /// The Repeat item's text, which says the current setting.
 pub fn repeat_menu_label(r: Repeat) -> &'static str {
@@ -377,6 +375,18 @@ pub fn collection_empty(kind: CollectionKind) -> &'static str {
     }
 }
 
+pub const COLLECTION_NOT_LOADED: &str =
+    "This part of your collection couldn't be loaded. View, Refresh my collection tries again.";
+
+fn collection_name(kind: CollectionKind) -> &'static str {
+    match kind {
+        CollectionKind::Tracks => "Your tracks",
+        CollectionKind::Albums => "Your albums",
+        CollectionKind::Artists => "Your artists",
+        CollectionKind::Playlists => "Your playlists",
+    }
+}
+
 pub fn favorite_set(on: bool) -> &'static str {
     if on { "Added to your collection." } else { "Removed from your collection." }
 }
@@ -536,6 +546,9 @@ pub fn failure(f: &Failure) -> String {
         Failure::Session(d) => format!("The saved login couldn't be refreshed: {d}"),
         Failure::Search(d) => format!("Searching failed: {d}"),
         Failure::Open(d) => format!("The list couldn't be loaded: {d}"),
+        Failure::OpenCollection { kind, reason } => {
+            format!("{} couldn't be loaded: {reason}", collection_name(*kind))
+        }
         Failure::Collection(d) => format!("TIDAL didn't take the change: {d}"),
         Failure::PlaylistChanged { playlist } => format!(
             "{} has changed since it was listed, so nothing was removed. Open it again and retry.",

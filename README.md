@@ -56,7 +56,9 @@ The app is `target/release/tidality` (`.exe` on Windows). Not yet built or tried
 | --- | --- |
 | Enter in the search field | Search tracks, albums, artists and playlists at once |
 | Down arrow in the search field | Go to the results |
-| Ctrl+1 to Ctrl+4 | Show tracks, albums, artists or playlists |
+| Ctrl+1 to Ctrl+4 | Show tracks, albums, artists or playlists: of your collection, or of the search results |
+| Alt+Home | My collection: back to it from anywhere, onto the list |
+| F5 | Load the part of your collection shown again |
 | Enter on a result | Play the list from this track on, or open an album, playlist or artist (top tracks) |
 | Shift+Enter on a result | Add it to the end of the queue (a whole album or playlist too) |
 | Ctrl+Enter on a result | Play it next |
@@ -69,11 +71,11 @@ The app is `target/release/tidality` (`.exe` on Windows). Not yet built or tried
 | Ctrl+Right, Ctrl+Left | Next track, previous track (or the start of this one after 3 seconds) |
 | Shift+Right, Shift+Left | 5 seconds forward, back |
 | Alt+Shift+Right, Alt+Shift+Left | 30 seconds forward, back |
-| Ctrl+Up, Ctrl+Down | Volume |
+| Ctrl+Up, Ctrl+Down | Volume, in steps of 5% |
+| Alt+Shift+Up, Alt+Shift+Down | Volume, in steps of 1% |
 | Ctrl+T | Say the time into the track |
 | Ctrl+S | Shuffle on or off |
 | Ctrl+R | Repeat: off, the whole queue, this track |
-| Ctrl+Shift+1 to Ctrl+Shift+4 | Your collection: tracks, albums, artists, playlists |
 | Ctrl+L, Ctrl+Shift+L | Add the selected item to your collection, take it out |
 | Ctrl+Shift+P | Add the selected track, album or playlist to one of your playlists, or a new one |
 | Ctrl+Shift+A | Go to the selected track's album |
@@ -90,13 +92,13 @@ In the search field, the keys it edits with (Ctrl+Left, Shift+Right, Home…) st
 
 Changes are saved to `shortcuts.json` beside the settings, as differences from the defaults. Media keys (play/pause, next, previous, stop) work too, and Windows' media flyout shows the track.
 
-**The collection and context menus.** *Collection* opens what you have saved in TIDAL. Each list replaces the results, and Backspace goes back. The context menu of a result or queue track has what can be done with it: play or open it, play it next, queue it, add it to or take it out of your collection, add it to a playlist, take it out of the playlist you are in (your own playlists only), go to its album or artist. The commands that are in the menus too work on the queue's selection while the queue has the focus, and on the results' otherwise.
+**The collection and context menus.** Tidality opens on your TIDAL collection, on the part you looked at last. A search puts its results over it, and Backspace goes back to it; so does Alt+Home, from anywhere. The *Show* box and Ctrl+1 to Ctrl+4 switch whichever of the two you're in. Each part of the collection is loaded when first shown and kept until it changes; F5 loads it again, for changes made in another app. The context menu of a result or queue track has what can be done with it: play or open it, play it next, queue it, add it to or take it out of your collection, add it to a playlist, take it out of the playlist you are in (your own playlists only), go to its album or artist. The commands that are in the menus too work on the queue's selection while the queue has the focus, and on the results' otherwise.
 
 Tidality doesn't ask TIDAL whether every search result is in your collection, so a result offers *Add to my collection* until a collection list has shown it there. Adding something twice does no harm. Your own playlists are always in your collection. Adding to a playlist doesn't check for tracks already in it.
 
 **The queue** sits between the results and *Now playing*. Its current track starts with "Playing:", "Paused:" or "Stopped:". Rows change without being read out again; track changes are spoken. When the next track has the same sample rate and channels, it is lined up 20 seconds before the end and follows without a gap; otherwise there is a short break while the output reopens. The queue isn't kept when Tidality closes yet. *Queue, Clear the queue* empties it, except for a track that is playing.
 
-The *Now playing* field (Tab to it) has the track, album, the format as it arrives ("24-bit / 96 kHz FLAC") and where the sound goes. Track changes, results and errors are spoken; nothing is spoken while a track just plays. *Playback, Quality* picks the tier asked for first (Hi-Res by default); lower ones are tried when a tier can't be played. *Low* is HE-AAC, which Tidality can't decode yet, so nothing plays at that setting.
+The *Now playing* field (Tab to it) has the track, album, the format as it arrives ("24-bit / 96 kHz FLAC") and where the sound goes. Track changes, results and errors are spoken; nothing is spoken while a track just plays. *Player, Quality* picks the tier asked for first (Hi-Res by default); lower ones are tried when a tier can't be played. *Low* is HE-AAC, which Tidality can't decode yet, so nothing plays at that setting.
 
 ## Using the spike
 
