@@ -1,4 +1,5 @@
-//! The Settings dialog: where the sound goes, where the queue shows, and updates.
+//! The Settings dialog: where the sound goes, where the queue shows, lyrics search, and
+//! updates.
 //!
 //! Standard controls only, each label created right before its control so screen readers
 //! name the control after it. OK is the default button and Escape cancels.
@@ -16,6 +17,8 @@ pub(super) struct Chosen {
     pub layout: Layout,
     pub check_for_updates: bool,
     pub update_channel: UpdateChannel,
+    pub lyrics_search: bool,
+    pub lyrics_online: bool,
 }
 
 /// Shows the dialog over `parent`, filled in from `current`. `None` when cancelled.
@@ -59,6 +62,11 @@ pub(super) fn show(parent: &Frame, current: &Settings) -> Option<Chosen> {
     };
     let queue_in_main = check_box(s::SETTINGS_QUEUE_IN_MAIN, current.layout.queue_in_main);
     let queue_in_player = check_box(s::SETTINGS_QUEUE_IN_PLAYER, current.layout.queue_in_player);
+    let lyrics = check_box(s::SETTINGS_LYRICS, current.lyrics_search);
+    let lyrics_online = check_box(s::SETTINGS_LYRICS_ONLINE, current.lyrics_online);
+    // The online lookup only means something while lyrics search is on.
+    lyrics_online.enable(current.lyrics_search);
+    lyrics.on_toggled(move |event| lyrics_online.enable(event.is_checked()));
 
     let check = CheckBox::builder(&panel).with_label(s::SETTINGS_CHECK_UPDATES).build();
     check.set_value(current.check_for_updates);
@@ -99,6 +107,8 @@ pub(super) fn show(parent: &Frame, current: &Settings) -> Option<Chosen> {
         },
         check_for_updates: check.get_value(),
         update_channel: channel.get_selection().and_then(|i| channels.get(i as usize).copied()).unwrap_or_default(),
+        lyrics_search: lyrics.get_value(),
+        lyrics_online: lyrics_online.get_value(),
     });
     dialog.destroy();
     chosen

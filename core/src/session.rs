@@ -313,34 +313,11 @@ impl Session {
                 offset: 0,
             })
             .await?;
-        let names = |a: &[tidlers::client::models::search::SearchArtistSummary]| {
-            a.iter()
-                .filter_map(|a| Some(ArtistItem { id: a.id.unwrap_or(0), name: a.name.clone()? }))
-                .collect::<Vec<_>>()
-        };
+        let names = search_artists;
         let me = self.user_id();
         Ok(SearchResults {
             query: query.to_string(),
-            tracks: r
-                .tracks
-                .map(|s| s.items)
-                .unwrap_or_default()
-                .into_iter()
-                .map(|t| TrackItem {
-                    id: t.id,
-                    artists: names(&t.artists),
-                    album_id: t.album.as_ref().map(|a| a.id),
-                    album: t.album.map(|a| a.title),
-                    hires: catalog::has_hires(t.media_metadata.as_ref().map(|m| m.tags.as_slice())),
-                    title: t.title,
-                    version: catalog::version(t.version),
-                    duration_secs: t.duration,
-                    track_number: t.track_number,
-                    audio_quality: t.audio_quality.unwrap_or_default(),
-                    explicit: t.explicit,
-                    streamable: t.allow_streaming.unwrap_or(true) && t.stream_ready.unwrap_or(true),
-                })
-                .collect(),
+            tracks: r.tracks.map(|s| s.items).unwrap_or_default().into_iter().map(search_track).collect(),
             albums: r
                 .albums
                 .map(|s| s.items)
@@ -377,6 +354,25 @@ impl Session {
                 })
                 .collect(),
         })
+    }
+
+    /// Searches tracks only, for finding one song.
+    pub async fn search_track_items(&self, query: &str, limit: u32) -> Result<Vec<TrackItem>, TidalError> {
+        use tidlers::client::models::search::config::{SearchConfig, SearchType};
+        let r = self
+            .client
+            .search(SearchConfig {
+                query: query.to_string(),
+                include_contributors: false,
+                include_did_you_mean: false,
+                include_user_playlists: false,
+                supports_user_data: false,
+                types: vec![SearchType::Tracks],
+                limit,
+                offset: 0,
+            })
+            .await?;
+        Ok(r.tracks.map(|s| s.items).unwrap_or_default().into_iter().map(search_track).collect())
     }
 
     /// The tracks a container opens to: an album's, a playlist's (videos left out), or an
@@ -476,6 +472,27 @@ fn json_manifest_string(m: &JsonTrackManifest) -> String {
         "urls": m.urls,
     })
     .to_string()
+}
+
+fn search_artists(a: &[tidlers::client::models::search::SearchArtistSummary]) -> Vec<ArtistItem> {
+    a.iter().filter_map(|a| Some(ArtistItem { id: a.id.unwrap_or(0), name: a.name.clone()? })).collect()
+}
+
+fn search_track(t: tidlers::client::models::search::SearchTrackHit) -> TrackItem {
+    TrackItem {
+        id: t.id,
+        artists: search_artists(&t.artists),
+        album_id: t.album.as_ref().map(|a| a.id),
+        album: t.album.map(|a| a.title),
+        hires: catalog::has_hires(t.media_metadata.as_ref().map(|m| m.tags.as_slice())),
+        title: t.title,
+        version: catalog::version(t.version),
+        duration_secs: t.duration,
+        track_number: t.track_number,
+        audio_quality: t.audio_quality.unwrap_or_default(),
+        explicit: t.explicit,
+        streamable: t.allow_streaming.unwrap_or(true) && t.stream_ready.unwrap_or(true),
+    }
 }
 
 /// Synced lyrics (`[00:04.09] line`) without their times.

@@ -17,6 +17,8 @@ reqwest.workspace = true
 tracing.workspace = true
 # The login's tokens in the system's credential store (Credential Manager, the keychain).
 keyring-core = "1.1"
+# Title and artist similarity for lyrics search matches. Pure Rust, no dependencies.
+strsim = "0.11"
 
 [target.'cfg(target_os = "windows")'.dependencies]
 # No default features: its "search" pulls in regex, for listing entries Tidality never lists.

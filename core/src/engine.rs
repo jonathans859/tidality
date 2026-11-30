@@ -31,6 +31,7 @@ use crate::catalog::{
 };
 use crate::discover::Resolved;
 use crate::links::Link;
+use crate::lyrics_search::{self, BoxFuture, LyricsHit, LyricsOrigin, LyricsSearchFailure, LyricsSearcher, TrackFinder};
 use crate::settings::{Layout, Settings, UpdateChannel};
 use crate::{Credentials, LoginKind, Quality, Session};
 
@@ -68,6 +69,9 @@ pub enum Command {
     CancelLogin,
     LogOut,
     Search { request: u64, query: String },
+    /// Finds the TIDAL tracks a line of lyrics belongs to. Answered by
+    /// [`Event::LyricsSearchDone`]. A new one cancels the one running.
+    LyricsSearch { request: u64, query: String },
     /// Lists a container's tracks. Answered by [`Event::Opened`].
     Open { request: u64, container: Container },
     /// Reads one of TIDAL's pages. Answered by [`Event::PageOpened`].
@@ -142,6 +146,8 @@ pub enum Command {
     /// the front end, which does the looking.
     SetUpdates { check: bool, channel: UpdateChannel },
     SetLayout(Layout),
+    /// Whether searching by lyrics is offered, and whether it may ask Genius.
+    SetLyricsSearch { enabled: bool, online: bool },
     /// Answered by [`Event::Position`].
     QueryPosition,
 }
@@ -238,6 +244,7 @@ pub enum Failure {
     /// Restoring or refreshing the saved login failed.
     Session(String),
     Search(String),
+    LyricsSearch { request: u64, reason: LyricsSearchFailure },
     Open(String),
     Lyrics(String),
     /// A part of the collection couldn't be listed.
@@ -274,6 +281,8 @@ pub enum Event {
     LoggedIn(Account),
     LoggedOut,
     SearchDone { request: u64, results: SearchResults },
+    /// Best first; empty when nothing matched well enough.
+    LyricsSearchDone { request: u64, query: String, hits: Vec<LyricsHit> },
     /// `positions[i]` is where `tracks[i]` sits in the container, for removing it from a
     /// playlist.
     Opened { request: u64, container: Container, tracks: Vec<TrackItem>, positions: Vec<usize> },
@@ -429,6 +438,8 @@ struct Shared {
     audio: std_mpsc::Sender<AudioCmd>,
     tx: mpsc::UnboundedSender<Msg>,
     contents: std::sync::Mutex<PlaylistContents>,
+    /// `None` when its HTTP client couldn't be made.
+    lyrics: Option<LyricsSearcher>,
 }
 
 impl Shared {
@@ -455,6 +466,8 @@ struct Core {
     pending_browser: Option<Session>,
     /// A device-code login polling TIDAL.
     login_task: Option<tokio::task::JoinHandle<()>>,
+    /// The lyrics search running, cancelled by the next.
+    lyrics_task: Option<tokio::task::JoinHandle<()>>,
     queue: Queue<TrackItem>,
     /// The entry being resolved, or handed to the audio thread, to follow the current
     /// one; with the number that tells its result from older ones.
@@ -518,6 +531,13 @@ async fn run(
         audio,
         tx,
         contents: std::sync::Mutex::new(HashMap::new()),
+        lyrics: match lyrics_search::genius::Genius::new() {
+            Ok(genius) => Some(LyricsSearcher::new(Arc::new(genius), LyricsOrigin::Genius)),
+            Err(e) => {
+                tracing::warn!("lyrics search unavailable: {e:?}");
+                None
+            }
+        },
     });
     let mut core = Core {
         shared,
@@ -526,6 +546,7 @@ async fn run(
         settings,
         pending_browser: None,
         login_task: None,
+        lyrics_task: None,
         queue,
         preload: None,
         preload_gen: 0,
@@ -685,6 +706,27 @@ impl Core {
                         Err(e) => shared.fail(Failure::Search(e)),
                     }
                 });
+            }
+            Command::LyricsSearch { request, query } => {
+                if let Some(task) = self.lyrics_task.take() {
+                    task.abort();
+                }
+                let Some(session) = self.session.clone() else { return };
+                if !self.settings.lyrics_online {
+                    return self.shared.fail(Failure::LyricsSearch { request, reason: LyricsSearchFailure::OnlineOff });
+                }
+                let shared = self.shared.clone();
+                self.lyrics_task = Some(tokio::spawn(async move {
+                    let Some(searcher) = shared.lyrics.as_ref() else {
+                        let reason = LyricsSearchFailure::SourceUnreachable("no HTTP client".to_owned());
+                        return shared.fail(Failure::LyricsSearch { request, reason });
+                    };
+                    let finder = Arc::new(TidalFinder { shared: shared.clone(), session });
+                    match searcher.search(&query, finder).await {
+                        Ok(hits) => shared.emit(Event::LyricsSearchDone { request, query, hits }),
+                        Err(reason) => shared.fail(Failure::LyricsSearch { request, reason }),
+                    }
+                }));
             }
             Command::Open { request, container } => {
                 let Some(session) = self.session.clone() else { return };
@@ -1056,6 +1098,11 @@ impl Core {
                 self.settings.layout = layout;
                 self.save_settings();
             }
+            Command::SetLyricsSearch { enabled, online } => {
+                self.settings.lyrics_search = enabled;
+                self.settings.lyrics_online = online;
+                self.save_settings();
+            }
             Command::QueryPosition => {
                 let _ = self.shared.audio.send(AudioCmd::Position);
             }
@@ -1377,6 +1424,23 @@ async fn fresh<'a>(
         }
     }
     Ok(session.read().await)
+}
+
+/// TIDAL's track search for the lyrics search, through the same login and throttle as
+/// everything else.
+struct TidalFinder {
+    shared: Arc<Shared>,
+    session: Arc<RwLock<Session>>,
+}
+
+impl TrackFinder for TidalFinder {
+    fn find<'a>(&'a self, query: &'a str) -> BoxFuture<'a, Result<Vec<TrackItem>, String>> {
+        Box::pin(async move {
+            let s = fresh(&self.shared, &self.session).await?;
+            let _permit = self.shared.throttle.acquire().await;
+            s.search_track_items(query, lyrics_search::CANDIDATES_PER_SONG).await.map_err(|e| e.to_string())
+        })
+    }
 }
 
 async fn container_tracks(

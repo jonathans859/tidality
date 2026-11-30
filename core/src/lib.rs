@@ -8,6 +8,7 @@ pub mod catalog;
 mod credentials;
 pub mod engine;
 mod files;
+pub mod lyrics_search;
 mod quality;
 mod collection;
 mod discover;
@@ -22,6 +23,7 @@ pub use catalog::{
 };
 pub use discover::Resolved;
 pub use links::Link;
+pub use lyrics_search::{LyricsHit, LyricsOrigin, LyricsSearchFailure};
 pub use credentials::{ClientPair, Credentials};
 pub use engine::{
     Account, AudioFormat, AudioOutput, Command, Engine, Event, EventSink, Failure, FolderChange, NowPlaying, PlayFailure,

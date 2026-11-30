@@ -5,7 +5,7 @@
 
 use tidality_core::{
     AlbumItem, ArtistItem, AudioFormat, CollectionKind, Container, Entry, Failure, FolderChange, FolderItem, LoginKind,
-    MixItem, NowPlaying, Page, PlayFailure, PlaylistChoice, PlaylistItem, Quality, Repeat, SearchResults, Section, TrackItem, ExclusiveFailure, UpdateChannel,
+    LyricsHit, LyricsOrigin, LyricsSearchFailure, MixItem, NowPlaying, Page, PlayFailure, PlaylistChoice, PlaylistItem, Quality, Repeat, SearchResults, Section, TrackItem, ExclusiveFailure, UpdateChannel,
     Finding, Inspection,
 };
 
@@ -19,7 +19,7 @@ pub const MENU_LOG_OUT: &str = "Log &out";
 pub const MENU_LOG_OUT_HELP: &str = "Forget this TIDAL login and log in again";
 pub const MENU_EXIT: &str = "E&xit\tCtrl+Q";
 pub const MENU_SETTINGS: &str = "&Settings\u{2026}\tCtrl+,";
-pub const MENU_SETTINGS_HELP: &str = "The output device, exclusive mode, where the queue shows, and updates";
+pub const MENU_SETTINGS_HELP: &str = "The output device, exclusive mode, where the queue shows, lyrics search, and updates";
 pub const MENU_CHECK_UPDATES: &str = "Check for &updates\u{2026}";
 pub const MENU_CHECK_UPDATES_HELP: &str = "Look for a newer Tidality and offer to install it";
 pub const MENU_EXIT_HELP: &str = "Stop playback and close Tidality";
@@ -179,6 +179,9 @@ start Tidality again."
 // Main view.
 pub const SEARCH_LABEL: &str = "&Search:";
 pub const KIND_LABEL: &str = "S&how:";
+pub const SEARCH_BY_LABEL: &str = "Search &by:";
+/// In this order: the catalog, then lyrics.
+pub const SEARCH_BY: [&str; 2] = ["Title, artist or album", "Lyrics"];
 pub const KINDS: [&str; 4] = ["Tracks", "Albums", "Artists", "Playlists"];
 pub const RESULTS_LABEL: &str = "&Results:";
 pub const QUEUE_LABEL: &str = "&Queue:";
@@ -202,6 +205,9 @@ pub const PLAYER_VOLUME_LABEL: &str = "V&olume:";
 pub const PLAYER_POSITION_LABEL: &str = "Pos&ition:";
 pub const READY: &str = "Ready.";
 pub const SEARCHING: &str = "Searching\u{2026}";
+pub const SEARCHING_LYRICS: &str = "Searching lyrics\u{2026}";
+pub const NO_LYRICS_MATCHES: &str = "No TIDAL tracks match these lyrics.";
+pub const LYRICS_SEARCH_OFF: &str = "Searching by lyrics is turned off in Settings.";
 pub const NOT_YET_SEARCHED: &str = "Type in the search field and press Enter.";
 pub const NO_TRACKS: &str = "No tracks found.";
 pub const NO_ALBUMS: &str = "No albums found.";
@@ -255,6 +261,58 @@ pub fn search_done(r: &SearchResults) -> String {
         count_of(r.artists.len(), "artist", "artists"),
         count_of(r.playlists.len(), "playlist", "playlists"),
     )
+}
+
+/// The results list's label (its accessible name) for a lyrics search.
+pub fn lyrics_results_label(query: &str) -> String {
+    const MAX: usize = 40;
+    let mut q: String = query.chars().take(MAX).collect();
+    if query.chars().count() > MAX {
+        q.push('\u{2026}');
+    }
+    // An `&` in the query would become a mnemonic.
+    format!("&Lyrics matches for \u{201c}{}\u{201d}:", q.replace('&', "&&"))
+}
+
+pub fn lyrics_done(count: usize) -> String {
+    match count {
+        0 => "No matches.".to_owned(),
+        n => format!("{}.", count_of(n, "match", "matches")),
+    }
+}
+
+/// "Title \u{2013} Artist \u{2013} Album, from Genius": the title first, where it's heard
+/// first, and where the match came from last.
+pub fn lyrics_row(hit: &LyricsHit) -> String {
+    let t = &hit.track;
+    let mut s = title_with_version(&t.title, t.version.as_deref());
+    if !t.artists.is_empty() {
+        s.push_str(" \u{2013} ");
+        s.push_str(&artists(&t.artists));
+    }
+    if let Some(album) = &t.album {
+        s.push_str(" \u{2013} ");
+        s.push_str(album);
+    }
+    if !t.streamable {
+        s.push_str(" \u{2013} not available");
+    }
+    s.push_str(match hit.origin {
+        LyricsOrigin::Genius => ", from Genius",
+    });
+    s
+}
+
+fn lyrics_failure(reason: &LyricsSearchFailure) -> String {
+    match reason {
+        LyricsSearchFailure::OnlineOff => {
+            "Searching by lyrics needs the online lookup at Genius, which is turned off in Settings.".to_owned()
+        }
+        LyricsSearchFailure::SourceUnreachable(d) => format!("Genius is unreachable: {d}"),
+        LyricsSearchFailure::SourceRateLimited => "Genius asks for fewer searches. Wait a moment and try again.".to_owned(),
+        LyricsSearchFailure::SourceBadResponse(d) => format!("Genius answered with something unexpected: {d}"),
+        LyricsSearchFailure::Tidal(d) => format!("Genius found songs, but searching TIDAL for them failed: {d}"),
+    }
 }
 
 fn count_of(n: usize, one: &str, many: &str) -> String {
@@ -673,6 +731,8 @@ pub const SETTINGS_OUTPUT_APPLIES: &str = "Output changes take effect from the n
 pub const SETTINGS_QUEUE_IN_MAIN: &str = "Show the &queue with the search and results";
 pub const SETTINGS_QUEUE_IN_PLAYER: &str = "Show the queue in the &player view";
 pub const SETTINGS_CHECK_UPDATES: &str = "Check for &updates at startup";
+pub const SETTINGS_LYRICS: &str = "Offer searching by &lyrics";
+pub const SETTINGS_LYRICS_ONLINE: &str = "Look lyrics up o&nline at Genius (what you type in a lyrics search is sent there)";
 pub const SETTINGS_CHANNEL: &str = "Update &channel:";
 pub const OK: &str = "OK";
 pub const CANCEL: &str = "Cancel";
@@ -852,6 +912,7 @@ pub fn failure(f: &Failure) -> String {
         Failure::Login(d) => format!("Logging in failed: {d}"),
         Failure::Session(d) => format!("The saved login couldn't be refreshed: {d}"),
         Failure::Search(d) => format!("Searching failed: {d}"),
+        Failure::LyricsSearch { reason, .. } => lyrics_failure(reason),
         Failure::Open(d) => format!("The list couldn't be loaded: {d}"),
         Failure::Lyrics(d) => format!("The lyrics couldn't be loaded: {d}"),
         Failure::OpenCollection { kind, reason } => {

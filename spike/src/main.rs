@@ -30,6 +30,9 @@ tidality-spike <command>
   get <path> [--v2|--open] [k=v ...]  GET an API path (v1 or v2 with the country code, or
                                OpenAPI) and print its JSON.
   search <query> [--session S]  List matching tracks with their tiers.
+  lyrics-search <words> [--session S]
+                               Find tracks by a line of their lyrics, as the app does:
+                               Genius' search, then TIDAL for each song.
   collection [--session S]     Count the collection's tracks, albums, artists, playlists.
   page home|explore|releases|<api path>|artist <id> [--session S]
                                List a page's sections and their first rows.
@@ -56,6 +59,23 @@ tidality-spike <command>
 
   --session device|pkce picks a saved login (default: pkce if present, else device).
 ";
+
+/// TIDAL's track search for `lyrics-search`, on the spike's session.
+struct Finder(std::sync::Arc<Session>);
+
+impl tidality_core::lyrics_search::TrackFinder for Finder {
+    fn find<'a>(
+        &'a self,
+        query: &'a str,
+    ) -> tidality_core::lyrics_search::BoxFuture<'a, std::result::Result<Vec<tidality_core::TrackItem>, String>> {
+        Box::pin(async move {
+            self.0
+                .search_track_items(query, tidality_core::lyrics_search::CANDIDATES_PER_SONG)
+                .await
+                .map_err(|e| e.to_string())
+        })
+    }
+}
 
 fn home() -> homeport::Homeport {
     homeport::Homeport::new("Tidality").with_config_override("TIDALITY_CONFIG_DIR")
@@ -469,6 +489,34 @@ async fn main() -> Result<()> {
             let session = open_session(&args).await?;
             let (kind, best) = session.subscription().await?;
             println!("Subscription: {kind}, highest sound quality: {best}");
+        }
+        "lyrics-search" => {
+            let query = args.get(1).context("lyrics-search <words>")?.clone();
+            let session = std::sync::Arc::new(open_session(&args).await?);
+            let genius = tidality_core::lyrics_search::genius::Genius::new().map_err(|e| anyhow!("{e:?}"))?;
+            let searcher = tidality_core::lyrics_search::LyricsSearcher::new(
+                std::sync::Arc::new(genius),
+                tidality_core::LyricsOrigin::Genius,
+            );
+            let started = std::time::Instant::now();
+            let hits = searcher
+                .search(&query, std::sync::Arc::new(Finder(session)))
+                .await
+                .map_err(|e| anyhow!("{e:?}"))?;
+            println!("{} matches in {:.1} s", hits.len(), started.elapsed().as_secs_f64());
+            for h in hits {
+                let t = &h.track;
+                let artists = t.artists.iter().map(|a| a.name.as_str()).collect::<Vec<_>>().join(", ");
+                println!(
+                    "{}  {}{} by {} on {} (score {:.2})",
+                    t.id,
+                    t.title,
+                    t.version.as_deref().map(|v| format!(" ({v})")).unwrap_or_default(),
+                    artists,
+                    t.album.as_deref().unwrap_or("?"),
+                    h.score
+                );
+            }
         }
         "search" => {
             let query = args.get(1).ok_or_else(|| anyhow!("missing query"))?;

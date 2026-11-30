@@ -30,6 +30,10 @@ pub struct Settings {
     pub update_channel: UpdateChannel,
     /// Which lists each view shows.
     pub layout: Layout,
+    /// Searching by a line of a song's lyrics is offered.
+    pub lyrics_search: bool,
+    /// Lyrics searches go to Genius. What's typed is sent there.
+    pub lyrics_online: bool,
 }
 
 /// Where the queue shows. The main view always has the search and its results, and the
@@ -72,6 +76,9 @@ impl Default for Settings {
             check_for_updates: true,
             update_channel: UpdateChannel::Stable,
             layout: Layout::default(),
+            // On, also for settings files from before they existed.
+            lyrics_search: true,
+            lyrics_online: true,
         }
     }
 }
@@ -108,6 +115,7 @@ mod tests {
         assert!(!s.exclusive);
         assert_eq!(s.update_channel, UpdateChannel::Stable);
         assert_eq!(s.layout, Layout::default());
+        assert!(s.lyrics_search && s.lyrics_online, "an older file gets lyrics search");
         let s: Settings = serde_json::from_str(r#"{"layout":{"queue_in_main":false}}"#).unwrap();
         assert!(!s.layout.queue_in_main && s.layout.queue_in_player);
     }

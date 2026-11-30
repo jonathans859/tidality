@@ -59,6 +59,7 @@ pub enum Action {
     Radio,
     PlayerView,
     Lyrics,
+    SearchLyrics,
 }
 
 /// Which tab of the dialog, and which keymap.
@@ -75,7 +76,7 @@ impl Scope {
 }
 
 impl Action {
-    pub const ALL: [Action; 37] = [
+    pub const ALL: [Action; 38] = [
         Action::PlayPause,
         Action::Stop,
         Action::Next,
@@ -114,6 +115,7 @@ impl Action {
         // Ids follow this order, so new ones go at the end.
         Action::PlayerView,
         Action::Lyrics,
+        Action::SearchLyrics,
     ];
 
     /// Those that can work from other programs: playback only.
@@ -172,6 +174,7 @@ impl Action {
             Action::Radio => "radio",
             Action::PlayerView => "player_view",
             Action::Lyrics => "lyrics",
+            Action::SearchLyrics => "search_lyrics",
         }
     }
 
@@ -220,6 +223,7 @@ impl Action {
             Action::Radio => "Ra&dio",
             Action::PlayerView => "Pla&yer view",
             Action::Lyrics => "&Lyrics",
+            Action::SearchLyrics => "Search by lyri&cs",
         }
     }
 
@@ -261,6 +265,7 @@ impl Action {
             Action::Radio => "A mix of tracks like the selected track or artist",
             Action::PlayerView => "Show the player's buttons instead of the lists, or the lists again",
             Action::Lyrics => "The words of the selected track, or of the playing one in the player view",
+            Action::SearchLyrics => "Go to the search field, set to find tracks from a line of their lyrics",
         }
     }
 
@@ -320,6 +325,7 @@ impl Action {
                 Action::Radio => "Ctrl+Shift+M",
                 Action::PlayerView => "Ctrl+B",
                 Action::Lyrics => "Ctrl+Y",
+                Action::SearchLyrics => "Ctrl+Shift+F",
             },
             // Ctrl+Alt+Shift: NVDA and JAWS use Ctrl+Alt+arrows for tables.
             Scope::Global => match self {

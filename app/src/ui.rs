@@ -24,7 +24,7 @@ use quiet_list::{QuietList, Select};
 use souvlaki::{MediaControlEvent, SeekDirection};
 use tidality_core::{
     ArtistItem, CollectionKind, Command, Container, Engine, Entry, Event as CoreEvent, EventSink, ExclusiveFailure,
-    Failure, Favorite, FolderItem, Link, Listing, NowPlaying, Page, PageLink, Quality, QueueView, Repeat, SearchResults, Settings,
+    Failure, Favorite, FolderItem, Link, Listing, LyricsHit, NowPlaying, Page, PageLink, Quality, QueueView, Repeat, SearchResults, Settings,
     TrackItem, TrackSource,
 };
 use ship_shape::UpdaterConfig;
@@ -167,6 +167,8 @@ enum Screen {
     Collection,
     /// The search results, of the kind in `State::kind`.
     Search,
+    /// Tracks found by a line of their lyrics, best first.
+    Lyrics { query: String, hits: Vec<LyricsHit> },
     /// `positions[i]`: where `tracks[i]` is in the container.
     Container { container: Container, tracks: Vec<TrackItem>, positions: Vec<usize> },
     /// One of TIDAL's pages, listing its sections.
@@ -205,6 +207,9 @@ struct Ui {
 
     search_label: StaticText,
     search: TextCtrl,
+    /// Title, artist or album (TIDAL's search), or lyrics. Shown while lyrics search is on.
+    search_by_label: StaticText,
+    search_by: Choice,
     kind_label: StaticText,
     kind: Choice,
     results_label: StaticText,
@@ -231,6 +236,7 @@ struct Ui {
 #[derive(Clone, Copy)]
 enum MainFocus {
     Search,
+    SearchBy,
     Kind,
     Results,
     Queue,
@@ -241,6 +247,8 @@ impl MainFocus {
     fn of(ui: &Ui) -> Self {
         if ui.search.has_focus() {
             Self::Search
+        } else if ui.search_by.has_focus() {
+            Self::SearchBy
         } else if ui.kind.has_focus() {
             Self::Kind
         } else if ui.queue.has_focus() {
@@ -255,6 +263,7 @@ impl MainFocus {
     fn widget(self, ui: &Ui) -> &dyn WxWidget {
         match self {
             Self::Search => &ui.search,
+            Self::SearchBy => &ui.search_by,
             Self::Kind => &ui.kind,
             Self::Results => &ui.results,
             Self::Queue => ui.queue,
@@ -294,6 +303,7 @@ struct State {
     rows_are_items: bool,
     next_request: u64,
     search_request: Option<u64>,
+    lyrics_request: Option<u64>,
     open_request: Option<u64>,
     /// What `open_request` brings replaces everything above the collection (Home, Explore).
     open_at_root: bool,
@@ -431,6 +441,7 @@ fn build(
         rows_are_items: false,
         next_request: 0,
         search_request: None,
+        lyrics_request: None,
         open_request: None,
         open_at_root: false,
         open_names: None,
@@ -782,6 +793,10 @@ fn build_controls(frame: Frame) -> Ui {
     let search_label = label(s::SEARCH_LABEL);
     let search = TextCtrl::builder(&panel).with_style(TextCtrlStyle::ProcessEnter).build();
     sizer.add(&search, 0, SizerFlag::All | SizerFlag::Expand, PAD);
+    let search_by_label = label(s::SEARCH_BY_LABEL);
+    let search_by = Choice::builder(&panel).with_choices(s::SEARCH_BY.iter().map(|k| (*k).to_owned()).collect()).build();
+    search_by.set_selection(0);
+    sizer.add(&search_by, 0, SizerFlag::All | SizerFlag::Expand, PAD);
     let kind_label = label(s::KIND_LABEL);
     let kind = Choice::builder(&panel).with_choices(s::KINDS.iter().map(|k| (*k).to_owned()).collect()).build();
     kind.set_selection(0);
@@ -858,6 +873,8 @@ fn build_controls(frame: Frame) -> Ui {
         cancel,
         search_label,
         search,
+        search_by_label,
+        search_by,
         kind_label,
         kind,
         results_label,
@@ -896,7 +913,9 @@ fn apply_view_focusing(ui: &Ui, st: &State, focus: Option<&dyn WxWidget>) {
     let idle = login && st.login == Login::Idle;
     let link = login && matches!(st.login, Login::Browser | Login::Finishing | Login::Device);
     let paste = login && matches!(st.login, Login::Browser | Login::Finishing);
-    let pairs: [(&dyn WxWidget, bool); 34] = [
+    let by = lists && st.settings.lyrics_search;
+    let kind = lists && kind_shown(st);
+    let pairs: [(&dyn WxWidget, bool); 36] = [
         (&ui.intro, idle),
         (&ui.login_browser, idle),
         (&ui.login_device, idle),
@@ -911,8 +930,10 @@ fn apply_view_focusing(ui: &Ui, st: &State, focus: Option<&dyn WxWidget>) {
         (&ui.cancel, link || (login && st.login == Login::Waiting)),
         (&ui.search_label, lists),
         (&ui.search, lists),
-        (&ui.kind_label, lists),
-        (&ui.kind, lists),
+        (&ui.search_by_label, by),
+        (&ui.search_by, by),
+        (&ui.kind_label, kind),
+        (&ui.kind, kind),
         (&ui.results_label, lists),
         (&ui.results, lists),
         (&ui.queue_label, queue),
@@ -1045,6 +1066,17 @@ fn edit_settings(ui: &Ui, state: &Rc<RefCell<State>>) {
     st.settings.update_channel = chosen.update_channel;
     st.send(Command::SetOutput(chosen.output));
     st.send(Command::SetUpdates { check: chosen.check_for_updates, channel: chosen.update_channel });
+    if (chosen.lyrics_search, chosen.lyrics_online) != (st.settings.lyrics_search, st.settings.lyrics_online) {
+        st.settings.lyrics_search = chosen.lyrics_search;
+        st.settings.lyrics_online = chosen.lyrics_online;
+        st.send(Command::SetLyricsSearch { enabled: chosen.lyrics_search, online: chosen.lyrics_online });
+        if !chosen.lyrics_search {
+            ui.search_by.set_selection(0);
+        }
+        // "Search by" comes and goes with the setting.
+        let focus: Option<&dyn WxWidget> = (ui.search_by.has_focus() && !chosen.lyrics_search).then_some(&ui.search);
+        apply_view_focusing(ui, &st, focus);
+    }
     if chosen.layout != st.settings.layout {
         st.settings.layout = chosen.layout;
         st.send(Command::SetLayout(chosen.layout));
@@ -1500,6 +1532,17 @@ fn act(ui: &Ui, state: &Rc<RefCell<State>>, action: Action) {
             ui.search.set_focus();
             ui.search.select_all();
         }
+        Action::SearchLyrics => {
+            if !state.borrow().settings.lyrics_search {
+                say(ui, s::LYRICS_SEARCH_OFF, Some(Priority::Medium));
+                return;
+            }
+            // Choosing from code sends no event, and the field says what it's for when
+            // focused: "Search, edit", with "Search by: Lyrics" after it.
+            ui.search_by.set_selection(1);
+            ui.search.set_focus();
+            ui.search.select_all();
+        }
         // Handled in `items`.
         Action::AddToCollection
         | Action::RemoveFromCollection
@@ -1538,7 +1581,7 @@ fn player_view_action(ui: &Ui, state: &Rc<RefCell<State>>, action: Action) -> bo
         }
         // The main view's handling serves both views.
         Action::GoToQueue => false,
-        Action::GoToSearch => {
+        Action::GoToSearch | Action::SearchLyrics => {
             leave_player(ui, &mut st, Some(&ui.search));
             false
         }
@@ -1764,6 +1807,20 @@ fn handle(ui: &Ui, state: &Rc<RefCell<State>>, event: CoreEvent) {
             drop(st);
             say(ui, &summary, Some(Priority::Medium));
         }
+        CoreEvent::LyricsSearchDone { request, query, hits } => {
+            let mut st = state.borrow_mut();
+            if st.lyrics_request != Some(request) {
+                return;
+            }
+            st.lyrics_request = None;
+            let summary = s::lyrics_done(hits.len());
+            st.stack.truncate(1);
+            st.stack.push(Place { screen: Screen::Lyrics { query, hits }, selection: 0 });
+            fill_list(ui, &mut st);
+            drop(st);
+            // The focus stays where it is; the list says what it holds when it's reached.
+            say(ui, &summary, Some(Priority::Medium));
+        }
         CoreEvent::Opened { request, container, tracks, positions } => {
             let mut st = state.borrow_mut();
             if st.open_request != Some(request) {
@@ -1982,6 +2039,13 @@ fn failed(ui: &Ui, state: &Rc<RefCell<State>>, failure: &Failure) {
             _ => {}
         },
         Failure::Search(_) => st.search_request = None,
+        Failure::LyricsSearch { request, .. } => {
+            // A search typed over since: nobody's waiting for it.
+            if st.lyrics_request != Some(*request) {
+                return;
+            }
+            st.lyrics_request = None;
+        }
         Failure::Open(_) => {
             st.open_request = None;
             st.pending_playlist_add = None;
@@ -2041,6 +2105,7 @@ fn submit_search(ui: &Ui, state: &Rc<RefCell<State>>) {
     if query.is_empty() {
         return;
     }
+    let by_lyrics = state.borrow().settings.lyrics_search && ui.search_by.get_selection() == Some(1);
     if let Some(link) = tidality_core::links::parse(&query) {
         open_link(ui, state, link);
         return;
@@ -2051,10 +2116,30 @@ fn submit_search(ui: &Ui, state: &Rc<RefCell<State>>) {
     }
     let mut st = state.borrow_mut();
     let request = st.request_id();
-    st.search_request = Some(request);
-    st.send(Command::Search { request, query });
-    drop(st);
-    say(ui, s::SEARCHING, None);
+    // One search at a time: the other kind's answer, if late, is dropped.
+    if by_lyrics {
+        st.search_request = None;
+        st.lyrics_request = Some(request);
+        st.send(Command::LyricsSearch { request, query });
+        drop(st);
+        // It takes a second or two (Genius, then TIDAL for each song): say it's on its way.
+        say(ui, s::SEARCHING_LYRICS, Some(Priority::Low));
+    } else {
+        st.lyrics_request = None;
+        st.search_request = Some(request);
+        st.send(Command::Search { request, query });
+        drop(st);
+        say(ui, s::SEARCHING, None);
+    }
+}
+
+/// The Show box applies to the collection and TIDAL's search results, not to tracks found by
+/// lyrics, nor to what was opened from them.
+fn kind_shown(st: &State) -> bool {
+    !matches!(
+        st.stack.iter().rev().find(|p| matches!(p.screen, Screen::Search | Screen::Collection | Screen::Lyrics { .. })),
+        Some(Place { screen: Screen::Lyrics { .. }, .. })
+    )
 }
 
 fn set_kind(ui: &Ui, state: &Rc<RefCell<State>>, kind: Kind) {
@@ -2167,6 +2252,14 @@ fn fill_list(ui: &Ui, st: &mut State) {
                 }
             }
         }
+        Screen::Lyrics { query, hits } => {
+            let label = s::lyrics_results_label(query);
+            if hits.is_empty() {
+                (label, vec![s::NO_LYRICS_MATCHES.to_owned()], false)
+            } else {
+                (label, hits.iter().map(s::lyrics_row).collect(), true)
+            }
+        }
         Screen::Page { page } => {
             let bio = page.bio.as_ref().map(|_| s::BIOGRAPHY_ROW.to_owned());
             let rows = bio.into_iter().chain(page.sections.iter().map(s::section_row)).collect();
@@ -2222,6 +2315,14 @@ fn fill_list(ui: &Ui, st: &mut State) {
     ui.results.set_items(&refs);
     let selection = st.top().selection.min(rows.len().saturating_sub(1) as u32);
     ui.results.set_selection(selection, true);
+    let kind = st.view == View::Main && !st.player && kind_shown(st);
+    if ui.kind.is_shown() != kind {
+        if !kind && ui.kind.has_focus() {
+            ui.results.set_focus();
+        }
+        ui.kind_label.show(kind);
+        ui.kind.show(kind);
+    }
     ui.panel.layout();
 }
 

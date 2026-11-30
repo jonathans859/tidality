@@ -183,6 +183,7 @@ pub(super) fn listed_item(ui: &Ui, st: &State) -> Option<Item> {
     let track = |tracks: &Vec<TrackItem>| (index < tracks.len()).then(|| Item::Track { tracks: tracks.clone(), index });
     match &st.top().screen {
         Screen::Container { tracks, .. } => track(tracks),
+        Screen::Lyrics { hits, .. } => track(&hits.iter().map(|h| h.track.clone()).collect()),
         Screen::Collection => match st.collection.get(&st.collection_kind.collection())? {
             Listing::Tracks(t) => track(t),
             Listing::Albums(a) => a.get(index).cloned().map(Item::Album),
