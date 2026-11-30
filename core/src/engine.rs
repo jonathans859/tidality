@@ -17,6 +17,7 @@ use std::sync::mpsc as std_mpsc;
 use std::thread::JoinHandle;
 use std::time::Duration;
 
+use serde::{Deserialize, Serialize};
 use tidality_player::queue::{Queue, Repeat};
 use tidality_player::{ExclusiveFailure, Inspection, InspectionSlot, Manifest, OutputPrefs, Playback, Source};
 use tokio::sync::{RwLock, Semaphore, mpsc};
@@ -431,6 +432,26 @@ struct Core {
     skipped: usize,
     /// Milliseconds into the track being heard, kept by the audio thread.
     position_ms: Arc<AtomicU64>,
+    /// Where to start the entry that was playing when Tidality last closed, in seconds.
+    resume: Option<(u64, f64)>,
+}
+
+/// The queue as it was when Tidality last closed.
+const QUEUE_FILE: &str = "queue.json";
+/// A place closer than this to either end of a track isn't kept: it starts over.
+const RESUME_MARGIN_SECS: f64 = 5.0;
+
+#[derive(Serialize, Deserialize)]
+struct SavedQueue {
+    queue: tidality_player::queue::Saved<TrackItem>,
+    /// Into the current track, when it was playing.
+    #[serde(default)]
+    position_secs: Option<f64>,
+}
+
+fn load_queue(dir: &Path) -> Option<SavedQueue> {
+    let text = std::fs::read_to_string(dir.join(QUEUE_FILE)).ok()?;
+    serde_json::from_str(&text).inspect_err(|e| tracing::warn!("{QUEUE_FILE} is unreadable: {e}")).ok()
 }
 
 async fn run(
@@ -451,6 +472,11 @@ async fn run(
     let mut queue = Queue::new(seed);
     queue.set_shuffle(settings.shuffle);
     queue.set_repeat(settings.repeat);
+    let mut resume = None;
+    if let Some(saved) = load_queue(&dir) {
+        let current = queue.restore(saved.queue);
+        resume = current.zip(saved.position_secs);
+    }
     let shared = Arc::new(Shared {
         dir,
         sink,
@@ -472,8 +498,12 @@ async fn run(
         preload_gen: 0,
         skipped: 0,
         position_ms,
+        resume,
     };
     core.start_up().await;
+    if !core.queue.is_empty() {
+        core.emit_queue();
+    }
     while let Some(msg) = rx.recv().await {
         match msg {
             Msg::Command(c) => core.handle(c).await,
@@ -501,6 +531,7 @@ async fn run(
             Msg::Shutdown => break,
         }
     }
+    core.save_queue(true);
     if let Some(task) = core.login_task.take() {
         task.abort();
     }
@@ -989,7 +1020,11 @@ impl Core {
         }
         match preload {
             None => {
+                let resume = self.resume.take().filter(|(entry, _)| *entry == prepared.entry).map(|(_, secs)| secs);
                 let _ = self.shared.audio.send(AudioCmd::Start { seq, prepared });
+                if let Some(secs) = resume {
+                    let _ = self.shared.audio.send(AudioCmd::SeekTo(secs));
+                }
             }
             Some(generation) => {
                 let wanted = self.preload == Some((generation, prepared.entry))
@@ -1100,7 +1135,26 @@ impl Core {
         let _ = self.shared.audio.send(AudioCmd::ClearNext);
     }
 
+    /// Writes the queue down for the next run; `closing` adds the place in the current track.
+    fn save_queue(&self, closing: bool) {
+        let ms = self.position_ms.load(Ordering::Relaxed);
+        let position_secs = (closing && ms != NO_POSITION && self.queue.current().is_some())
+            .then(|| ms as f64 / 1000.0)
+            .filter(|secs| {
+                let length = self.queue.current().map_or(0.0, |e| e.item.duration_secs as f64);
+                *secs > RESUME_MARGIN_SECS && *secs < length - RESUME_MARGIN_SECS
+            });
+        let saved = SavedQueue { queue: self.queue.save(), position_secs };
+        let written = serde_json::to_vec(&saved)
+            .map_err(std::io::Error::other)
+            .and_then(|bytes| crate::files::write_atomically(&self.shared.dir.join(QUEUE_FILE), &bytes));
+        if let Err(e) = written {
+            tracing::warn!("saving the queue: {e}");
+        }
+    }
+
     fn emit_queue(&self) {
+        self.save_queue(false);
         self.shared.emit(Event::Queue(QueueView {
             rows: self.queue.entries().iter().map(|e| QueueRow { id: e.id, track: e.item.clone() }).collect(),
             current: self.queue.current_id(),

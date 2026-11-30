@@ -33,6 +33,19 @@ enum Position {
     Before(usize),
 }
 
+/// What's kept of a queue between runs. Entry ids aren't: they're given anew.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Saved<T> {
+    /// In the order they play.
+    pub items: Vec<T>,
+    /// The current item, or with `playing` false the one that comes next.
+    pub at: usize,
+    pub playing: bool,
+    /// While shuffled: the order to go back to, as indices into `items`.
+    #[serde(default)]
+    pub unshuffled: Vec<usize>,
+}
+
 #[derive(Debug, Clone)]
 pub struct Queue<T> {
     entries: Vec<Entry<T>>,
@@ -111,6 +124,36 @@ impl<T: Clone> Queue<T> {
                 Entry { id, item }
             })
             .collect()
+    }
+
+    pub fn save(&self) -> Saved<T> {
+        let (at, playing) = match self.position {
+            Position::At(i) => (i, true),
+            Position::Before(i) => (i, false),
+        };
+        Saved {
+            items: self.entries.iter().map(|e| e.item.clone()).collect(),
+            at,
+            playing,
+            unshuffled: self.unshuffled.iter().filter_map(|id| self.index_of(*id)).collect(),
+        }
+    }
+
+    /// Takes over what was saved, keeping the shuffle and repeat set. Returns the current
+    /// entry's id, if one was current.
+    pub fn restore(&mut self, saved: Saved<T>) -> Option<u64> {
+        self.entries = self.wrap(saved.items);
+        let len = self.entries.len();
+        self.position = if saved.playing && saved.at < len { Position::At(saved.at) } else { Position::Before(saved.at.min(len)) };
+        self.unshuffled.clear();
+        if self.shuffle {
+            let mut seen = vec![false; len];
+            let whole = saved.unshuffled.len() == len && saved.unshuffled.iter().all(|i| *i < len && !std::mem::replace(&mut seen[*i], true));
+            // Anything else was saved unshuffled, or is damaged: the order as it is will do.
+            let order: Vec<usize> = if whole { saved.unshuffled } else { (0..len).collect() };
+            self.unshuffled = order.into_iter().map(|i| self.entries[i].id).collect();
+        }
+        self.current_id()
     }
 
     /// Replaces everything with `items`, `start` becoming current. With shuffle on,
@@ -299,6 +342,43 @@ impl<T: Clone> Queue<T> {
             let j = (self.rng % (i as u64 + 1)) as usize;
             tail.swap(i, j);
         }
+    }
+}
+
+#[cfg(test)]
+mod saved_tests {
+    use super::*;
+
+    #[test]
+    fn save_and_restore_keep_order_place_and_unshuffled_order() {
+        let mut q = Queue::new(7);
+        q.replace((0..10).collect(), 3);
+        q.set_shuffle(true);
+        let saved = q.save();
+        let mut back = Queue::new(1);
+        back.set_shuffle(true);
+        let current = back.restore(saved.clone());
+        assert_eq!(back.current().map(|e| e.item), Some(3));
+        assert_eq!(current, back.current_id());
+        let items = |q: &Queue<i32>| q.entries().iter().map(|e| e.item).collect::<Vec<_>>();
+        assert_eq!(items(&back), items(&q));
+        back.set_shuffle(false);
+        assert_eq!(items(&back), (0..10).collect::<Vec<_>>());
+
+        // Nothing current: the next one stays next.
+        q.leave_current();
+        let mut back = Queue::new(1);
+        assert_eq!(back.restore(q.save()), None);
+        assert_eq!(back.after_current().and_then(|id| back.get(id)).map(|e| e.item), q.after_current().and_then(|id| q.get(id)).map(|e| e.item));
+
+        // A damaged order is ignored.
+        let mut bad = saved;
+        bad.unshuffled = vec![0, 0];
+        let mut back = Queue::new(1);
+        back.set_shuffle(true);
+        back.restore(bad);
+        back.set_shuffle(false);
+        assert_eq!(back.len(), 10);
     }
 }
 

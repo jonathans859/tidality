@@ -3,10 +3,12 @@
 //! Plain data with owned strings, so it crosses threads (and, later, FFI) freely. No text
 //! meant for people is built here: the app turns these into labels.
 
+use serde::{Deserialize, Serialize};
+
 /// TIDAL's tag for a track or album that has a Hi-Res (24-bit) master.
 const HIRES_TAG: &str = "HIRES_LOSSLESS";
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TrackItem {
     pub id: u64,
     pub title: String,
@@ -41,7 +43,7 @@ pub struct AlbumItem {
     pub explicit: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ArtistItem {
     pub id: u64,
     pub name: String,
