@@ -33,6 +33,9 @@ tidality-spike <command>
                                SCRIPT: comma list of at_seconds:action, actions are
                                seek=SECS, fwd=SECS, back=SECS, pause, resume, stop.
 
+  bench <track-id> <tier> [--session S]
+                               Decode the whole track without output, as fast as possible.
+
   --session device|pkce picks a saved login (default: pkce if present, else device).
 ";
 
@@ -202,6 +205,30 @@ async fn main() -> Result<()> {
             let session = open_session(&args).await?;
             let dump = arg_value(&args, "--dump").map(PathBuf::from);
             resolve::run(&session, id, dump.as_deref()).await?;
+        }
+        "bench" => {
+            let id = parse_track_id(args.get(1))?;
+            let tier = args
+                .get(2)
+                .and_then(|t| Quality::from_api_name(&t.to_ascii_uppercase()))
+                .ok_or_else(|| anyhow!("tier must be LOW, HIGH, LOSSLESS or HI_RES_LOSSLESS"))?;
+            let session = open_session(&args).await?;
+            let info = session.playback_info(id, tier).await?;
+            let manifest = tidality_player::Manifest::parse(&info.manifest_mime_type, &info.manifest)?;
+            let mut source = tidality_player::open_source(&manifest, reqwest::Client::new()).await?;
+            println!("Format: {}", source.format().describe());
+            let t = std::time::Instant::now();
+            let samples = tokio::task::spawn_blocking(move || -> Result<u64> {
+                let mut out = Vec::new();
+                let mut total = 0u64;
+                while source.decode_next(&mut out)? {
+                    total += out.len() as u64;
+                    out.clear();
+                }
+                Ok(total)
+            })
+            .await??;
+            println!("Decoded {samples} samples in {} ms", t.elapsed().as_millis());
         }
         "play" => {
             let id = parse_track_id(args.get(1))?;
