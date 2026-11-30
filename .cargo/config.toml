@@ -1,0 +1,8 @@
+[env]
+# Don't leave idle MSBuild worker processes behind after the wxWidgets build.
+MSBUILDDISABLENODEREUSE = "1"
+
+# Link the C/C++ runtime into the exe, so it starts without the Visual C++
+# Redistributable installed.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

@@ -1,0 +1,443 @@
+//! Every piece of text Tidality shows or speaks, in one place.
+//!
+//! English only for now. Labels use `&` for the Alt-key mnemonic; screen readers drop it
+//! from the name.
+
+use tidality_core::{
+    AlbumItem, ArtistItem, AudioFormat, Container, Failure, LoginKind, NowPlaying, PlayFailure,
+    PlaylistItem, Quality, SearchResults, TrackItem,
+};
+
+pub const APP_NAME: &str = "Tidality";
+
+// Menus. A tab separates the shortcut, which wx turns into an accelerator.
+pub const MENU_APP: &str = "&Tidality";
+pub const MENU_LOG_OUT: &str = "Log &out";
+pub const MENU_LOG_OUT_HELP: &str = "Forget this TIDAL login and log in again";
+pub const MENU_EXIT: &str = "E&xit\tCtrl+Q";
+pub const MENU_EXIT_HELP: &str = "Stop playback and close Tidality";
+
+pub const MENU_PLAYBACK: &str = "&Playback";
+pub const MENU_PAUSE: &str = "&Pause or resume\tCtrl+P";
+pub const MENU_PAUSE_HELP: &str = "Pause the track, or carry on playing it";
+pub const MENU_STOP: &str = "&Stop\tCtrl+Shift+S";
+pub const MENU_STOP_HELP: &str = "Stop the track";
+pub const MENU_VOLUME_UP: &str = "Volume &up\tCtrl+Up";
+pub const MENU_VOLUME_UP_HELP: &str = "Make playback louder";
+pub const MENU_VOLUME_DOWN: &str = "Volume &down\tCtrl+Down";
+pub const MENU_VOLUME_DOWN_HELP: &str = "Make playback quieter";
+pub const MENU_POSITION: &str = "Say &time\tCtrl+T";
+pub const MENU_POSITION_HELP: &str = "Say how far into the track playback is";
+pub const MENU_QUALITY: &str = "&Quality";
+pub const MENU_QUALITY_HELP: &str = "The tier to ask TIDAL for first";
+
+pub const MENU_VIEW: &str = "&View";
+pub const MENU_TRACKS: &str = "&Tracks\tCtrl+1";
+pub const MENU_ALBUMS: &str = "&Albums\tCtrl+2";
+pub const MENU_ARTISTS: &str = "A&rtists\tCtrl+3";
+pub const MENU_PLAYLISTS: &str = "&Playlists\tCtrl+4";
+pub const MENU_KIND_HELP: &str = "Show this kind of search result";
+pub const MENU_BACK: &str = "&Back\tAlt+Left";
+pub const MENU_BACK_HELP: &str = "Go back to the previous list";
+pub const MENU_SEARCH: &str = "&Search\tCtrl+F";
+pub const MENU_SEARCH_HELP: &str = "Go to the search field";
+
+pub fn quality_menu_label(q: Quality) -> &'static str {
+    match q {
+        Quality::HiResLossless => "&Hi-Res (up to 24-bit / 192 kHz FLAC)",
+        Quality::Lossless => "&Lossless (16-bit / 44.1 kHz FLAC)",
+        Quality::High => "Hi&gh (320 kbit/s AAC)",
+        Quality::Low => "Lo&w (96 kbit/s AAC)",
+    }
+}
+
+pub fn quality_name(q: Quality) -> &'static str {
+    match q {
+        Quality::HiResLossless => "Hi-Res",
+        Quality::Lossless => "Lossless",
+        Quality::High => "High",
+        Quality::Low => "Low",
+    }
+}
+
+// Login view.
+pub const LOGIN_INTRO: &str = "Log in to TIDAL to search and play music.";
+pub const LOGIN_BROWSER: &str = "Log in with a &browser (up to Hi-Res)";
+pub const LOGIN_DEVICE: &str = "Log in with a &device code (up to 16-bit / 44.1 kHz)";
+pub const LOGIN_LINK_LABEL: &str = "Login &address:";
+pub const LOGIN_COPY: &str = "&Copy address";
+pub const LOGIN_OPEN: &str = "&Open in browser";
+pub const LOGIN_BROWSER_STEPS: &str = "Open the address in a browser and log in. The browser then ends on a \
+page that says it can't be found. Copy that page's address from the address bar and paste it below, \
+within a few minutes.";
+pub const LOGIN_REDIRECT_LABEL: &str = "Address the browser &ended on:";
+pub const LOGIN_FINISH: &str = "&Finish login";
+pub const LOGIN_CANCEL: &str = "Ca&ncel";
+pub const LOGIN_BROWSER_STARTED: &str =
+    "Open the login address in a browser, log in, then paste the address the browser ends on.";
+pub const LOGIN_COPIED: &str = "Address copied.";
+pub const LOGIN_COPY_FAILED: &str = "The address couldn't be copied.";
+pub const LOGIN_OPEN_FAILED: &str = "No browser could be opened. Copy the address instead.";
+pub const LOGIN_PASTE_FIRST: &str = "Paste the address the browser ended on first.";
+pub const LOGIN_WORKING: &str = "Logging in\u{2026}";
+pub const LOGIN_WAITING_DEVICE: &str = "Getting a code from TIDAL\u{2026}";
+pub const LOGIN_WAITING_BROWSER: &str = "Preparing the login\u{2026}";
+
+pub fn login_device_steps(code: &str) -> String {
+    format!(
+        "Open the address in a browser and approve the login there. The code is {code}. \
+Tidality carries on by itself once you have approved it."
+    )
+}
+
+pub fn login_device_started(code: &str) -> String {
+    format!("Open the login address in a browser and approve the code {}.", spell(code))
+}
+
+/// Letters of a code apart, so a screen reader says them one by one.
+fn spell(code: &str) -> String {
+    code.chars().map(String::from).collect::<Vec<_>>().join(" ")
+}
+
+pub fn logged_in(username: Option<&str>, subscription: Option<&str>, kind: LoginKind) -> String {
+    let mut s = match username {
+        Some(u) => format!("Logged in as {u}"),
+        None => "Logged in".to_owned(),
+    };
+    if let Some(sub) = subscription {
+        s.push_str(&format!(" ({})", subscription_name(sub)));
+    }
+    s.push('.');
+    if kind == LoginKind::DeviceCode {
+        s.push_str(" A device-code login gets at most 16-bit / 44.1 kHz; log in with a browser for Hi-Res.");
+    }
+    s
+}
+
+fn subscription_name(raw: &str) -> String {
+    match raw {
+        "HIFI_PLUS" => "HiFi Plus".to_owned(),
+        "HIFI" => "HiFi".to_owned(),
+        "PREMIUM" => "Premium".to_owned(),
+        "FREE" => "Free".to_owned(),
+        other => other.to_owned(),
+    }
+}
+
+pub const LOGGED_OUT: &str = "Logged out.";
+pub const CONFIRM_LOG_OUT: &str = "Log out of TIDAL? You'll need to log in again to play anything.";
+
+// Credentials.
+pub fn needs_credentials(path: &str) -> String {
+    format!(
+        "Tidality needs a TIDAL client ID and secret to log in, and has none yet. TIDAL changes them \
+from time to time, so none are built in.\n\nUse the ones that come with the tidlers library? They are \
+saved to {path}, where you can replace them later.\n\nIf you choose No, put your own in that file and \
+start Tidality again."
+    )
+}
+
+// Main view.
+pub const SEARCH_LABEL: &str = "&Search:";
+pub const KIND_LABEL: &str = "S&how:";
+pub const KINDS: [&str; 4] = ["Tracks", "Albums", "Artists", "Playlists"];
+pub const RESULTS_LABEL: &str = "&Results:";
+pub const NOW_PLAYING_LABEL: &str = "&Now playing:";
+pub const NOTHING_PLAYING: &str = "Nothing is playing.";
+pub const READY: &str = "Ready.";
+pub const SEARCHING: &str = "Searching\u{2026}";
+pub const NOT_YET_SEARCHED: &str = "Type in the search field and press Enter.";
+pub const NO_TRACKS: &str = "No tracks found.";
+pub const NO_ALBUMS: &str = "No albums found.";
+pub const NO_ARTISTS: &str = "No artists found.";
+pub const NO_PLAYLISTS: &str = "No playlists found.";
+pub const EMPTY_CONTAINER: &str = "This list has no tracks.";
+pub const NOTHING_TO_GO_BACK_TO: &str = "Nothing to go back to.";
+
+pub fn results_label(kind_index: usize) -> String {
+    format!("&{}:", KINDS[kind_index])
+}
+
+pub fn container_label(c: &Container) -> String {
+    match c {
+        Container::Album(a) => format!("&Album {}:", a.title),
+        Container::Artist(a) => format!("&Top tracks by {}:", a.name),
+        Container::Playlist(p) => format!("&Playlist {}:", p.title),
+    }
+}
+
+pub fn opening(c: &Container) -> String {
+    match c {
+        Container::Album(a) => format!("Opening {}\u{2026}", a.title),
+        Container::Artist(a) => format!("Opening {}\u{2026}", a.name),
+        Container::Playlist(p) => format!("Opening {}\u{2026}", p.title),
+    }
+}
+
+pub fn opened(c: &Container, count: usize) -> String {
+    let name = match c {
+        Container::Album(a) => &a.title,
+        Container::Artist(a) => return format!("Top tracks by {}: {}.", a.name, count_of(count, "track", "tracks")),
+        Container::Playlist(p) => &p.title,
+    };
+    format!("{name}: {}.", count_of(count, "track", "tracks"))
+}
+
+pub fn search_done(r: &SearchResults) -> String {
+    format!(
+        "{}, {}, {}, {}.",
+        count_of(r.tracks.len(), "track", "tracks"),
+        count_of(r.albums.len(), "album", "albums"),
+        count_of(r.artists.len(), "artist", "artists"),
+        count_of(r.playlists.len(), "playlist", "playlists"),
+    )
+}
+
+fn count_of(n: usize, one: &str, many: &str) -> String {
+    if n == 1 { format!("1 {one}") } else { format!("{n} {many}") }
+}
+
+fn artists(names: &[String]) -> String {
+    names.join(", ")
+}
+
+/// TIDAL often has the version in the title already ("Northern Lights (Remixes)").
+fn title_with_version(title: &str, version: Option<&str>) -> String {
+    match version {
+        Some(v) if !title.to_lowercase().contains(&v.to_lowercase()) => format!("{title} ({v})"),
+        _ => title.to_owned(),
+    }
+}
+
+pub fn duration(secs: u64) -> String {
+    let (h, m, s) = (secs / 3600, secs / 60 % 60, secs % 60);
+    if h > 0 { format!("{h}:{m:02}:{s:02}") } else { format!("{m}:{s:02}") }
+}
+
+/// A track row. `numbered` for an album, where the position matters.
+pub fn track_row(t: &TrackItem, numbered: bool) -> String {
+    let mut s = String::new();
+    if numbered && let Some(n) = t.track_number {
+        s.push_str(&format!("{n}. "));
+    }
+    s.push_str(&title_with_version(&t.title, t.version.as_deref()));
+    if !t.artists.is_empty() {
+        s.push_str(" \u{2013} ");
+        s.push_str(&artists(&t.artists));
+    }
+    s.push_str(" \u{2013} ");
+    s.push_str(&duration(t.duration_secs));
+    if t.hires {
+        s.push_str(" \u{2013} Hi-Res");
+    }
+    if t.explicit {
+        s.push_str(" \u{2013} explicit");
+    }
+    if !t.streamable {
+        s.push_str(" \u{2013} not available");
+    }
+    s
+}
+
+pub fn album_row(a: &AlbumItem) -> String {
+    let mut s = title_with_version(&a.title, a.version.as_deref());
+    if !a.artists.is_empty() {
+        s.push_str(" \u{2013} ");
+        s.push_str(&artists(&a.artists));
+    }
+    if let Some(y) = &a.year {
+        s.push_str(&format!(" \u{2013} {y}"));
+    }
+    if let Some(n) = a.track_count {
+        s.push_str(&format!(" \u{2013} {}", count_of(n as usize, "track", "tracks")));
+    }
+    if a.hires {
+        s.push_str(" \u{2013} Hi-Res");
+    }
+    if a.explicit {
+        s.push_str(" \u{2013} explicit");
+    }
+    s
+}
+
+pub fn artist_row(a: &ArtistItem) -> String {
+    a.name.clone()
+}
+
+pub fn playlist_row(p: &PlaylistItem) -> String {
+    match p.track_count {
+        Some(n) => format!("{} \u{2013} {}", p.title, count_of(n as usize, "track", "tracks")),
+        None => p.title.clone(),
+    }
+}
+
+// Playback.
+pub fn loading(t: &TrackItem) -> String {
+    format!("Loading {}\u{2026}", t.title)
+}
+
+pub fn track_by(t: &TrackItem) -> String {
+    let title = title_with_version(&t.title, t.version.as_deref());
+    if t.artists.is_empty() { title } else { format!("{title} by {}", artists(&t.artists)) }
+}
+
+/// "24-bit / 96 kHz FLAC", the format as text.
+pub fn format(f: &AudioFormat) -> String {
+    let khz = f64::from(f.sample_rate) / 1000.0;
+    let rate = if khz.fract() == 0.0 { format!("{khz:.0}") } else { format!("{khz:.1}") };
+    let codec = match f.codec.as_str() {
+        "flac" => "FLAC",
+        "aac" => "AAC",
+        other => other,
+    };
+    match f.bits_per_sample {
+        Some(bits) => format!("{bits}-bit / {rate} kHz {codec}"),
+        None => format!("{rate} kHz {codec}"),
+    }
+}
+
+fn khz(rate: u32) -> String {
+    let khz = f64::from(rate) / 1000.0;
+    if khz.fract() == 0.0 { format!("{khz:.0} kHz") } else { format!("{khz:.1} kHz") }
+}
+
+/// What gets spoken when a track starts: who, what, and how it's coming in.
+pub fn now_playing_spoken(n: &NowPlaying) -> String {
+    format!("{}, {}", track_by(&n.track), format(&n.format))
+}
+
+/// The "Now playing" field, one fact per line.
+pub fn now_playing_text(n: &NowPlaying, paused: bool) -> String {
+    let mut lines = Vec::new();
+    let who = track_by(&n.track);
+    lines.push(if paused { format!("Paused: {who}") } else { who });
+    if let Some(album) = &n.track.album {
+        lines.push(format!("Album: {album}"));
+    }
+    let channels = match n.format.channels {
+        1 => "mono".to_owned(),
+        2 => "stereo".to_owned(),
+        c => format!("{c} channels"),
+    };
+    lines.push(format!("Quality: {}, {channels}", format(&n.format)));
+    // Only worth saying when the track has better than what came: a track without a
+    // Hi-Res master always arrives as Lossless.
+    let best = if n.track.hires { Some(Quality::HiResLossless) } else { Quality::from_api_name(&n.track.audio_quality) };
+    let expected = best.map_or(n.requested, |b| b.min(n.requested));
+    if let Some(granted) = n.granted
+        && granted < expected
+    {
+        lines.push(format!(
+            "TIDAL delivered {} instead of {}.",
+            quality_name(granted),
+            quality_name(n.requested)
+        ));
+    }
+    let mut output = format!("Output: {}", n.output.device);
+    if n.output.device_rate != n.format.sample_rate && n.output.device_rate != 0 {
+        output.push_str(&format!(
+            ", running at {}. The system converts {} to {}, so this isn't bit-perfect.",
+            khz(n.output.device_rate),
+            khz(n.format.sample_rate),
+            khz(n.output.device_rate)
+        ));
+    } else {
+        output.push_str(&format!(" at {}.", khz(n.output.device_rate)));
+    }
+    lines.push(output);
+    lines.join("\n")
+}
+
+pub fn window_title(n: Option<&NowPlaying>) -> String {
+    match n {
+        Some(n) => format!("{} \u{2013} {APP_NAME}", track_by(&n.track)),
+        None => APP_NAME.to_owned(),
+    }
+}
+
+pub const PAUSED: &str = "Paused.";
+pub const RESUMED: &str = "Playing.";
+pub const STOPPED: &str = "Stopped.";
+pub const NOTHING_PLAYING_SPOKEN: &str = "Nothing is playing.";
+
+pub fn finished(t: &TrackItem) -> String {
+    format!("Finished {}.", t.title)
+}
+
+pub fn volume(v: f32) -> String {
+    format!("Volume {}%.", (v * 100.0).round() as i32)
+}
+
+pub fn position(secs: f64, total: Option<f64>) -> String {
+    let at = duration(secs.max(0.0) as u64);
+    match total {
+        Some(t) => format!("{at} of {}.", duration(t.max(0.0) as u64)),
+        None => format!("{at}."),
+    }
+}
+
+pub fn quality_set(q: Quality) -> String {
+    format!("Quality {}. It applies from the next track.", quality_name(q))
+}
+
+// Errors.
+pub const ERROR_TITLE: &str = "Tidality \u{2013} problem";
+
+pub fn failure(f: &Failure) -> String {
+    match f {
+        Failure::Credentials(d) => format!("The client credentials can't be read or saved: {d}"),
+        Failure::Login(d) => format!("Logging in failed: {d}"),
+        Failure::Session(d) => format!("The saved login couldn't be refreshed: {d}"),
+        Failure::Search(d) => format!("Searching failed: {d}"),
+        Failure::Open(d) => format!("The list couldn't be loaded: {d}"),
+        Failure::Play { track, reason } => match reason {
+            PlayFailure::Unsupported(what) => format!(
+                "{} can't be played yet: TIDAL only offers it in a format Tidality doesn't support ({what}).",
+                track.title
+            ),
+            PlayFailure::Other(d) => format!("{} couldn't be played: {d}", track.title),
+        },
+        Failure::Audio(d) => format!("Playback stopped because of a sound problem: {d}"),
+        Failure::Settings(d) => format!("Settings couldn't be saved: {d}"),
+    }
+}
+
+pub fn config_dir_failed(e: &str) -> String {
+    format!("Tidality's settings folder can't be created: {e}")
+}
+
+pub fn engine_failed(e: &str) -> String {
+    format!("Tidality couldn't start its background work: {e}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn formats_read_as_text() {
+        let f = |bits, rate| AudioFormat { codec: "flac".into(), sample_rate: rate, channels: 2, bits_per_sample: bits };
+        assert_eq!(format(&f(Some(24), 96_000)), "24-bit / 96 kHz FLAC");
+        assert_eq!(format(&f(Some(16), 44_100)), "16-bit / 44.1 kHz FLAC");
+        assert_eq!(format(&f(Some(24), 88_200)), "24-bit / 88.2 kHz FLAC");
+        assert_eq!(format(&f(None, 44_100)), "44.1 kHz FLAC");
+    }
+
+    #[test]
+    fn durations() {
+        assert_eq!(duration(0), "0:00");
+        assert_eq!(duration(225), "3:45");
+        assert_eq!(duration(3725), "1:02:05");
+    }
+
+    #[test]
+    fn version_once() {
+        assert_eq!(title_with_version("Northern Lights (Remixes)", Some("Remixes")), "Northern Lights (Remixes)");
+        assert_eq!(title_with_version("Hotel California", Some("Live")), "Hotel California (Live)");
+    }
+
+    #[test]
+    fn codes_are_spelled() {
+        assert_eq!(spell("AB1C"), "A B 1 C");
+    }
+}

@@ -1,0 +1,28 @@
+//! Tidality: a lightweight, screen-reader-friendly TIDAL client.
+
+// No console window in release builds: a screen reader would list it as a second window.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod strings;
+mod ui;
+
+use homeport::Homeport;
+
+fn main() {
+    tidality_core::install_tls_provider();
+    let home = Homeport::new(strings::APP_NAME).with_config_override("TIDALITY_CONFIG_DIR");
+    let config_dir = match home.create_config_dir() {
+        Ok(dir) => dir,
+        Err(e) => {
+            // No window exists yet to show this in; the log can't be written either.
+            eprintln!("{}", strings::config_dir_failed(&e.to_string()));
+            std::process::exit(1);
+        }
+    };
+    let _log = logkeeper::Logkeeper::new(&config_dir, "tidality")
+        .with_crates(["tidality", "tidality_core", "tidality_player"])
+        .init(logkeeper::Level::Info);
+    tracing::info!("Tidality {} starting, config in {}", env!("CARGO_PKG_VERSION"), config_dir.display());
+    ui::run(config_dir);
+    tracing::info!("Tidality closed");
+}

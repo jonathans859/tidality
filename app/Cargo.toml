@@ -1,0 +1,16 @@
+[package]
+name = "tidality"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+tidality-core.workspace = true
+# No default features: no image formats, printing or regex needed, and no wx assert
+# dialogs in front of a screen reader user.
+wxdragon = { version = "0.9.25", default-features = false }
+live-region = "0.3.3"
+logkeeper = "0.1"
+homeport.workspace = true
+tracing.workspace = true
