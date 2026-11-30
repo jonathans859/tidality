@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["core", "player", "app", "spike"]
+members = ["core", "player", "app", "spike", "xtask"]
 exclude = ["vendor/tidlers"]
 
 [workspace.package]

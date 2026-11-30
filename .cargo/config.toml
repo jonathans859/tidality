@@ -1,3 +1,7 @@
+[alias]
+# Release packaging (xtask/): cargo xtask package
+xtask = "run --package xtask --"
+
 [env]
 # Don't leave idle MSBuild worker processes behind after the wxWidgets build.
 MSBUILDDISABLENODEREUSE = "1"
