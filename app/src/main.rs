@@ -7,6 +7,7 @@ mod keymap;
 mod media;
 mod strings;
 mod ui;
+mod updates;
 
 use homeport::Homeport;
 
@@ -42,7 +43,7 @@ fn main() {
             None
         }
     };
-    ui::run(config_dir, door, args);
+    ui::run(config_dir, home.kind(), door, args);
     tracing::info!("Tidality closed");
 }
 

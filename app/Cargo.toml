@@ -27,6 +27,16 @@ souvlaki = { version = "0.9.3", default-features = false }
 doorbell = "0.1.2"
 serde.workspace = true
 serde_json.workspace = true
+# Updates from GitHub releases, signed with minisign.
+ship-shape = "0.6.1"
+
+[target.'cfg(target_os = "windows")'.dependencies]
+# Already in the tree through doorbell and others; named for GetGUIThreadInfo.
+windows = { version = "0.62", features = ["Win32_UI_WindowsAndMessaging"] }
+
+[dev-dependencies]
+# What ship-shape verifies with, to check the public key and a signed release.
+minisign-verify = "0.3"
 
 [build-dependencies]
 # The Windows manifest and version resource, and the commit for the updater.

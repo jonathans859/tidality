@@ -7,32 +7,41 @@
 //! drains.
 
 mod items;
+mod settings;
 
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 
 use live_region::Priority;
 use quiet_list::{QuietList, Select};
 use souvlaki::{MediaControlEvent, SeekDirection};
 use tidality_core::{
-    ArtistItem, CollectionKind, Command, Container, Engine, Entry, Event as CoreEvent, EventSink, Failure, Favorite,
-    Link, Listing, NowPlaying, Page, PageLink, Quality, QueueView, Repeat, SearchResults, TrackItem, TrackSource,
+    ArtistItem, CollectionKind, Command, Container, Engine, Entry, Event as CoreEvent, EventSink, ExclusiveFailure,
+    Failure, Favorite, Link, Listing, NowPlaying, Page, PageLink, Quality, QueueView, Repeat, SearchResults, Settings,
+    TrackItem, TrackSource,
 };
+use ship_shape::UpdaterConfig;
 use wx_utils::global_hotkeys::GlobalHotkeys;
 use wxdragon::prelude::*;
 
 use crate::keymap::{Action, Keymap};
 use crate::media::Media;
 use crate::strings as s;
+use crate::updates;
 
 const ID_LOG_OUT: i32 = ID_HIGHEST + 1;
 const ID_EXIT: i32 = ID_HIGHEST + 2;
 const ID_SHORTCUTS: i32 = ID_HIGHEST + 3;
 const ID_CLEAR_QUEUE: i32 = ID_HIGHEST + 4;
+const ID_CHECK_UPDATES: i32 = ID_HIGHEST + 5;
+/// wxWidgets' `wxID_PREFERENCES`, which wxDragon doesn't name: on macOS it puts Settings in
+/// the application menu, with Cmd+Comma.
+const ID_SETTINGS: i32 = 5022;
 /// Four ids from here, in `Quality::ALL_BEST_FIRST` order.
 const ID_QUALITY: i32 = ID_HIGHEST + 30;
 /// One id per action from here, in `Action::ALL` order.
@@ -64,6 +73,8 @@ enum Incoming {
     Media(MediaControlEvent),
     /// What a copy started later was given (see `main`), or this copy at its start.
     Ring(Vec<String>),
+    /// The quiet check at start found this version.
+    UpdateFound(String),
 }
 
 struct Forward(Sender<Incoming>);
@@ -238,6 +249,15 @@ struct State {
     menu_artists: Vec<ArtistItem>,
     /// Waiting for the user's playlists, to ask which one these go into.
     pending_playlist_add: Option<TrackSource>,
+    /// As the engine last reported them, for the Settings dialog.
+    settings: Settings,
+    updater: Arc<UpdaterConfig>,
+    /// A version found at start, to offer once the window isn't busy.
+    update_found: Option<String>,
+    /// Set by the updater when its installer is ready and Tidality should close.
+    update_quit: Arc<AtomicBool>,
+    /// The last reason exclusive mode failed, said once rather than with every track.
+    exclusive_said: Option<ExclusiveFailure>,
 }
 
 impl State {
@@ -257,13 +277,20 @@ impl State {
     }
 }
 
-/// `door`: where copies started later ring (see `main`). `args`: what this copy was given.
-pub fn run(config_dir: PathBuf, door: Option<doorbell::Door>, args: Vec<String>) {
+/// `install`: how this copy was installed, for the updater. `door`: where copies started
+/// later ring (see `main`). `args`: what this copy was given.
+pub fn run(config_dir: PathBuf, install: homeport::InstallKind, door: Option<doorbell::Door>, args: Vec<String>) {
     let door = RefCell::new(door);
-    let _ = wxdragon::main(move |_| build(config_dir.clone(), door.borrow_mut().take(), args.clone()));
+    let _ = wxdragon::main(move |app| build(app, config_dir.clone(), install, door.borrow_mut().take(), args.clone()));
 }
 
-fn build(config_dir: PathBuf, door: Option<doorbell::Door>, args: Vec<String>) {
+fn build(
+    app: wxdragon::app::App,
+    config_dir: PathBuf,
+    install: homeport::InstallKind,
+    door: Option<doorbell::Door>,
+    args: Vec<String>,
+) {
     let (keymap, keymap_problem) = Keymap::load(&config_dir);
     let frame = Frame::builder().with_title(s::APP_NAME).with_size(Size::new(720, 600)).build();
     frame.set_menu_bar(menu_bar(&keymap));
@@ -278,6 +305,13 @@ fn build(config_dir: PathBuf, door: Option<doorbell::Door>, args: Vec<String>) {
         let tx = tx.clone();
         door.listen(move |message| {
             let _ = tx.send(Incoming::Ring(message));
+        });
+    }
+    // macOS hands a tidal:// link to the running app, not as an argument.
+    {
+        let tx = tx.clone();
+        app.on_open_url(move |url| {
+            let _ = tx.send(Incoming::Ring(vec![url]));
         });
     }
     let engine = match Engine::start(config_dir.clone(), Arc::new(Forward(tx.clone()))) {
@@ -333,6 +367,11 @@ fn build(config_dir: PathBuf, door: Option<doorbell::Door>, args: Vec<String>) {
         favorites: HashSet::new(),
         menu_artists: Vec::new(),
         pending_playlist_add: None,
+        settings: Settings::default(),
+        updater: updates::config(install),
+        update_found: None,
+        update_quit: Arc::new(AtomicBool::new(false)),
+        exclusive_said: None,
     }));
 
     bind(ui, &state);
@@ -361,11 +400,25 @@ fn build(config_dir: PathBuf, door: Option<doorbell::Door>, args: Vec<String>) {
     say(&ui, s::READY, None);
     frame.centre();
     frame.show(true);
+    if ship_shape::relaunched_after_update() {
+        // Windows doesn't let a relaunched app come to the front by itself.
+        ship_shape::ui::bring_to_front_after_update(&frame);
+        say(&ui, &s::updated_to(&version_name()), Some(Priority::Medium));
+    }
     if let Some(problem) = keymap_problem {
         say(&ui, &s::shortcuts_unreadable(&problem), Some(Priority::High));
     }
     if !taken.is_empty() {
         say(&ui, &s::hotkeys_taken(&taken), Some(Priority::High));
+    }
+}
+
+/// This build's version as spoken: a development build also says its commit.
+fn version_name() -> String {
+    if option_env!("TIDALITY_IS_DEV") == Some("1") {
+        format!("{} ({})", env!("CARGO_PKG_VERSION"), updates::SHORT_COMMIT)
+    } else {
+        env!("CARGO_PKG_VERSION").to_owned()
     }
 }
 
@@ -381,7 +434,10 @@ fn menu_bar(keymap: &Keymap) -> MenuBar {
         menu.append(action_id(a), &action_label(keymap, a, Repeat::Off), a.help(), kind);
     };
     let app = Menu::builder()
+        .append_item(ID_SETTINGS, s::MENU_SETTINGS, s::MENU_SETTINGS_HELP)
         .append_item(ID_SHORTCUTS, s::MENU_SHORTCUTS, s::MENU_SHORTCUTS_HELP)
+        .append_separator()
+        .append_item(ID_CHECK_UPDATES, s::MENU_CHECK_UPDATES, s::MENU_CHECK_UPDATES_HELP)
         .append_separator()
         .append_item(ID_LOG_OUT, s::MENU_LOG_OUT, s::MENU_LOG_OUT_HELP)
         .append_separator()
@@ -682,6 +738,50 @@ fn edit_shortcuts(ui: &Ui, state: &Rc<RefCell<State>>) {
     }
 }
 
+fn edit_settings(ui: &Ui, state: &Rc<RefCell<State>>) {
+    let current = state.borrow().settings.clone();
+    let Some(chosen) = settings::show(&ui.frame, &current) else { return };
+    let mut st = state.borrow_mut();
+    st.settings.output_device = chosen.output.device.clone();
+    st.settings.exclusive = chosen.output.exclusive;
+    st.settings.check_for_updates = chosen.check_for_updates;
+    st.settings.update_channel = chosen.update_channel;
+    st.send(Command::SetOutput(chosen.output));
+    st.send(Command::SetUpdates { check: chosen.check_for_updates, channel: chosen.update_channel });
+}
+
+/// Starts ship-shape's check, which offers the update in a dialog. `Manual` also says when
+/// there's nothing new, or the check failed.
+fn check_for_updates(ui: &Ui, state: &Rc<RefCell<State>>, trigger: ship_shape::ui::CheckTrigger) {
+    let st = state.borrow();
+    let quit = st.update_quit.clone();
+    let config = st.updater.clone();
+    let channel = updates::channel(st.settings.update_channel);
+    drop(st);
+    ship_shape::ui::run_update_check_with_exit_handler(config, &ui.frame, channel, trigger, move || {
+        quit.store(true, Ordering::Relaxed);
+    });
+}
+
+/// Whether a dialog can open now without getting in the way: no modal is up (it disables
+/// the frame) and no menu is open (timer ticks run inside menus too).
+fn window_is_free(ui: &Ui) -> bool {
+    ui.frame.is_enabled() && !in_menu()
+}
+
+#[cfg(target_os = "windows")]
+fn in_menu() -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{GUI_INMENUMODE, GUITHREADINFO, GetGUIThreadInfo};
+    let mut info = GUITHREADINFO { cbSize: size_of::<GUITHREADINFO>() as u32, ..Default::default() };
+    // SAFETY: `info` is a valid GUITHREADINFO with cbSize set, as the call requires.
+    unsafe { GetGUIThreadInfo(0, &mut info) }.is_ok() && info.flags.contains(GUI_INMENUMODE)
+}
+
+#[cfg(not(target_os = "windows"))]
+fn in_menu() -> bool {
+    false
+}
+
 fn bind(ui: Ui, state: &Rc<RefCell<State>>) {
     {
         let state = state.clone();
@@ -689,6 +789,8 @@ fn bind(ui: Ui, state: &Rc<RefCell<State>>) {
             let id = event.get_id();
             match id {
                 ID_SHORTCUTS => edit_shortcuts(&ui, &state),
+                ID_SETTINGS => edit_settings(&ui, &state),
+                ID_CHECK_UPDATES => check_for_updates(&ui, &state, ship_shape::ui::CheckTrigger::Manual),
                 ID_LOG_OUT => log_out(&ui, &state),
                 ID_EXIT => {
                     ui.frame.close(true);
@@ -1051,7 +1153,18 @@ fn poll(ui: Ui, state: &Rc<RefCell<State>>, rx: Receiver<Incoming>) -> &'static 
                 Incoming::Hotkey(action) => act(&ui, &state, action),
                 Incoming::Media(event) => media_key(&ui, &state, event),
                 Incoming::Ring(message) => ring(&ui, &state, message),
+                Incoming::UpdateFound(version) => {
+                    tracing::info!("offering version {version}");
+                    state.borrow_mut().update_found = Some(version);
+                }
             }
+        }
+        if state.borrow().update_quit.load(Ordering::Relaxed) {
+            // The updater's installer waits for Tidality to close.
+            ui.frame.close(true);
+        } else if state.borrow().update_found.is_some() && window_is_free(&ui) {
+            state.borrow_mut().update_found = None;
+            check_for_updates(&ui, &state, ship_shape::ui::CheckTrigger::Automatic);
         }
         busy.set(false);
     });
@@ -1074,7 +1187,12 @@ fn handle(ui: &Ui, state: &Rc<RefCell<State>>, event: CoreEvent) {
             }
         }
         CoreEvent::Ready { settings, account } => {
+            if settings.check_for_updates {
+                let st = state.borrow();
+                updates::check_quietly(st.updater.clone(), settings.update_channel, st.incoming.clone(), Incoming::UpdateFound);
+            }
             let mut st = state.borrow_mut();
+            st.settings = settings.clone();
             st.collection_kind = Kind::of(settings.collection_kind);
             st.volume = settings.volume;
             st.quality = settings.quality;
@@ -1276,10 +1394,17 @@ fn handle(ui: &Ui, state: &Rc<RefCell<State>>, event: CoreEvent) {
                 m.playing(&now);
             }
             let spoken = s::now_playing_spoken(&now);
+            // Said once, not with every track that plays in shared mode after it.
+            let failed = now.output.exclusive_failed.clone();
+            let exclusive_news = (failed.is_some() && failed != st.exclusive_said).then(|| failed.clone()).flatten();
+            st.exclusive_said = failed;
             st.now = Some(now);
             refresh_queue(ui, &st);
             drop(st);
             say(ui, &spoken, Some(Priority::Medium));
+            if let Some(why) = exclusive_news {
+                say(ui, &s::exclusive_failed(&why), Some(Priority::Medium));
+            }
         }
         CoreEvent::Paused(paused) => {
             let mut st = state.borrow_mut();

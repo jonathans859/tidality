@@ -5,7 +5,7 @@
 
 use tidality_core::{
     AlbumItem, ArtistItem, AudioFormat, CollectionKind, Container, Entry, Failure, LoginKind, MixItem, NowPlaying,
-    Page, PlayFailure, PlaylistItem, Quality, Repeat, SearchResults, Section, TrackItem,
+    Page, PlayFailure, PlaylistItem, Quality, Repeat, SearchResults, Section, TrackItem, ExclusiveFailure, UpdateChannel,
 };
 
 pub const APP_NAME: &str = "Tidality";
@@ -17,6 +17,10 @@ pub const MENU_SHORTCUTS_HELP: &str = "Change the keys for Tidality's commands, 
 pub const MENU_LOG_OUT: &str = "Log &out";
 pub const MENU_LOG_OUT_HELP: &str = "Forget this TIDAL login and log in again";
 pub const MENU_EXIT: &str = "E&xit\tCtrl+Q";
+pub const MENU_SETTINGS: &str = "&Settings\u{2026}\tCtrl+,";
+pub const MENU_SETTINGS_HELP: &str = "The output device, exclusive mode and updates";
+pub const MENU_CHECK_UPDATES: &str = "Check for &updates\u{2026}";
+pub const MENU_CHECK_UPDATES_HELP: &str = "Look for a newer Tidality and offer to install it";
 pub const MENU_EXIT_HELP: &str = "Stop playback and close Tidality";
 pub const MENU_PLAYBACK: &str = "&Player";
 pub const MENU_QUALITY: &str = "&Quality";
@@ -532,6 +536,57 @@ pub fn format(f: &AudioFormat) -> String {
     }
 }
 
+// Settings.
+pub const SETTINGS_TITLE: &str = "Settings";
+pub const SETTINGS_DEVICE: &str = "&Output device:";
+pub const DEFAULT_DEVICE: &str = "System default";
+pub const SETTINGS_EXCLUSIVE: &str = "&Exclusive mode: bit-perfect at full volume, but every other program on this device, \
+     a screen reader too, goes silent while a track plays";
+pub const SETTINGS_OUTPUT_APPLIES: &str = "Output changes take effect from the next track.";
+pub const SETTINGS_CHECK_UPDATES: &str = "Check for &updates at startup";
+pub const SETTINGS_CHANNEL: &str = "Update &channel:";
+pub const OK: &str = "OK";
+pub const CANCEL: &str = "Cancel";
+
+pub fn device_not_connected(name: &str) -> String {
+    format!("{name} (not connected)")
+}
+
+pub fn channel_name(channel: UpdateChannel) -> &'static str {
+    match channel {
+        UpdateChannel::Stable => "Releases",
+        UpdateChannel::Development => "Development builds, one for every change",
+    }
+}
+
+pub fn updated_to(version: &str) -> String {
+    format!("Updated to {APP_NAME} {version}.")
+}
+
+/// Why exclusive mode couldn't be had, said once when it happens.
+pub fn exclusive_failed(why: &ExclusiveFailure) -> String {
+    format!("Exclusive mode isn't available: {}. Playing in shared mode.", exclusive_reason(why))
+}
+
+#[cfg(target_os = "windows")]
+fn exclusive_reason(why: &ExclusiveFailure) -> String {
+    match why {
+        ExclusiveFailure::InUse => "another program is using the device exclusively".to_owned(),
+        ExclusiveFailure::NotAllowed => {
+            "the device doesn't allow it. Sound settings, the device's properties, Advanced, can change that".to_owned()
+        }
+        ExclusiveFailure::Format { rate, channels } => {
+            format!("the device can't play {} with {channels} channels", khz(*rate))
+        }
+        ExclusiveFailure::Other(e) => e.clone(),
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn exclusive_reason(why: &ExclusiveFailure) -> String {
+    match *why {}
+}
+
 fn khz(rate: u32) -> String {
     let khz = f64::from(rate) / 1000.0;
     if khz.fract() == 0.0 { format!("{khz:.0} kHz") } else { format!("{khz:.1} kHz") }
@@ -570,7 +625,9 @@ pub fn now_playing_text(n: &NowPlaying, paused: bool) -> String {
         ));
     }
     let mut output = format!("Output: {}", n.output.device);
-    if n.output.device_rate != n.format.sample_rate && n.output.device_rate != 0 {
+    if let Some(bits) = n.output.exclusive_bits {
+        output.push_str(&format!(" at {}, exclusive mode, {bits}-bit.", khz(n.output.device_rate)));
+    } else if n.output.device_rate != n.format.sample_rate && n.output.device_rate != 0 {
         output.push_str(&format!(
             ", running at {}. The system converts {} to {}, so this isn't bit-perfect.",
             khz(n.output.device_rate),
