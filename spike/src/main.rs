@@ -27,6 +27,12 @@ tidality-spike <command>
   whoami [--session S]         Refresh the token, show user and subscription.
   search <query> [--session S]  List matching tracks with their tiers.
   collection [--session S]     Count the collection's tracks, albums, artists, playlists.
+  page home|explore|<api path>|artist <id> [--session S]
+                               List a page's sections and their first rows.
+  radio track|artist <id> [--session S]
+                               List the first tracks of a track's or artist's radio.
+  link <tidal.com link> [--session S]
+                               Show what a link points to.
   write-test [--session S]     CHANGES THE ACCOUNT: favorites a track and takes it out,
                                makes a playlist \"Tidality test\", edits and deletes it.
   resolve <track-id> [--session S] [--dump DIR]
@@ -255,6 +261,77 @@ async fn main() -> Result<()> {
             session.delete_playlist(&uuid).await?;
             let still = session.own_playlists().await?.iter().any(|p| p.uuid == uuid);
             println!("deleted; still listed: {still}");
+        }
+        "page" | "radio" | "link" => {
+            use tidality_core::{ArtistItem, Container, Entry, PageRef, RadioSeed, Resolved, TrackItem};
+            let session = open_session(&args).await?;
+            let rest: Vec<&str> = args.iter().skip(1).filter(|a| !a.starts_with("--")).map(String::as_str).collect();
+            let artist = |id: &str| -> Result<ArtistItem> {
+                Ok(ArtistItem { id: id.parse()?, name: String::new() })
+            };
+            let started = std::time::Instant::now();
+            let print_tracks = |tracks: &[TrackItem]| {
+                for t in tracks.iter().take(5) {
+                    println!("  {} - {}", t.title, t.artists.first().map_or("", |a| a.name.as_str()));
+                }
+                println!("  ({} tracks)", tracks.len());
+            };
+            match (args[0].as_str(), rest.as_slice()) {
+                ("page", [what, more @ ..]) => {
+                    let page = match (*what, more) {
+                        ("home", _) => PageRef::Home,
+                        ("explore", _) => PageRef::Path("pages/explore".into()),
+                        ("artist", [id, ..]) => PageRef::Artist(artist(id)?),
+                        (path, _) => PageRef::Path(path.to_string()),
+                    };
+                    let page = session.page(&page).await?;
+                    println!("{:?} in {:?}", page.title, started.elapsed());
+                    for section in &page.sections {
+                        println!("{:?}: {} rows, more: {:?}", section.title, section.entries.len(), section.more.as_ref().map(|m| &m.path));
+                        for e in section.entries.iter().take(3) {
+                            let row = match e {
+                                Entry::Track(t) => format!("track {} {}", t.id, t.title),
+                                Entry::Album(a) => format!("album {} {}", a.id, a.title),
+                                Entry::Artist(a) => format!("artist {} {}", a.id, a.name),
+                                Entry::Playlist(p) => format!("playlist {} {} own={}", p.uuid, p.title, p.owned),
+                                Entry::Mix(m) => format!("mix {} {} / {:?}", m.id, m.title, m.subtitle),
+                                Entry::Page(l) => format!("page {} {}", l.path, l.title),
+                            };
+                            println!("  {row}");
+                        }
+                    }
+                }
+                ("radio", [kind, id]) => {
+                    let seed = if *kind == "artist" {
+                        RadioSeed::Artist(artist(id)?)
+                    } else {
+                        match session.resolve(&tidality_core::Link::Track(id.parse()?)).await? {
+                            Resolved::Track(t) => RadioSeed::Track(t),
+                            _ => bail!("not a track"),
+                        }
+                    };
+                    let mix = session.radio(&seed).await?;
+                    let (tracks, _) = session.container_tracks_at(&Container::Mix(mix.clone())).await?;
+                    println!("mix {} in {:?}", mix.id, started.elapsed());
+                    print_tracks(&tracks);
+                }
+                ("link", [text]) => {
+                    let Some(link) = tidality_core::links::parse(text) else {
+                        bail!("not a link Tidality can open");
+                    };
+                    println!("{link:?}");
+                    match session.resolve(&link).await? {
+                        Resolved::Track(t) => println!("track {} {}", t.id, t.title),
+                        Resolved::Artist(a) => println!("artist {} {}", a.id, a.name),
+                        Resolved::Container(c) => {
+                            let (tracks, _) = session.container_tracks_at(&c).await?;
+                            println!("{c:?}");
+                            print_tracks(&tracks);
+                        }
+                    }
+                }
+                _ => print!("{USAGE}"),
+            }
         }
         "collection" => {
             use tidality_core::{CollectionKind, Listing};
