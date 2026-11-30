@@ -21,7 +21,10 @@ use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use crate::{Error, source::{Source, StreamFormat}};
 
 /// Ring buffer length.
-const RING_SECS: f64 = 0.5;
+const RING_SECS: f64 = 1.5;
+/// Audio buffered before sound starts (at the start and after a seek), so a
+/// network stream that is still picking up speed doesn't stutter.
+const PRIME_SECS: f64 = 0.5;
 /// Frames over which volume changes and post-seek starts ramp.
 const RAMP_FRAMES: u32 = 256;
 
@@ -59,10 +62,13 @@ struct Shared {
     paused: AtomicBool,
     flush: AtomicBool,
     base_frame: AtomicU64,
+    /// Where the next flush puts `base_frame`; set before raising `flush`.
+    seek_frame: AtomicU64,
     played: AtomicU64,
     decoder_done: AtomicBool,
     finished: AtomicBool,
     started: AtomicBool,
+    flushes: AtomicU64,
     underruns: AtomicU64,
     error: Mutex<Option<String>>,
 }
@@ -113,6 +119,8 @@ impl Playback {
         shared.volume.store(volume.to_bits(), Ordering::Relaxed);
 
         let cb = shared.clone();
+        let prime_samples = ((format.sample_rate as f64 * PRIME_SECS) as usize) * channels;
+        let mut priming = true;
         let mut gain = volume;
         let mut ramp_left = 0u32;
         let stream = device
@@ -128,11 +136,23 @@ impl Playback {
                         if let Ok(chunk) = consumer.read_chunk(n) {
                             chunk.commit_all();
                         }
+                        cb.base_frame.store(cb.seek_frame.load(Ordering::Relaxed), Ordering::Relaxed);
                         cb.played.store(0, Ordering::Relaxed);
+                        // Waiting for the network after a seek isn't an underrun.
+                        cb.started.store(false, Ordering::Relaxed);
                         // Start the new position from silence, not with a click.
                         gain = 0.0;
                         ramp_left = RAMP_FRAMES;
+                        cb.flushes.fetch_add(1, Ordering::Relaxed);
                         cb.flush.store(false, Ordering::Release);
+                    }
+                    if priming {
+                        if consumer.slots() >= prime_samples || cb.decoder_done.load(Ordering::Acquire) {
+                            priming = false;
+                        } else {
+                            data.fill(0.0);
+                            return;
+                        }
                     }
                     if cb.paused.load(Ordering::Relaxed) {
                         data.fill(0.0);
@@ -248,6 +268,16 @@ impl Playback {
         self.shared.finished.load(Ordering::Acquire)
     }
 
+    /// Seeks the output has carried out so far.
+    pub fn seeks_done(&self) -> u64 {
+        self.shared.flushes.load(Ordering::Relaxed)
+    }
+
+    /// Frames played since the last seek landed.
+    pub fn frames_since_seek(&self) -> u64 {
+        self.shared.played.load(Ordering::Relaxed)
+    }
+
     pub fn underruns(&self) -> u64 {
         self.shared.underruns.load(Ordering::Relaxed)
     }
@@ -333,7 +363,7 @@ fn seek_and_flush(source: &mut dyn Source, secs: f64, shared: &Shared) -> Result
     let frame = source.seek(secs)?;
     shared.decoder_done.store(false, Ordering::Release);
     shared.finished.store(false, Ordering::Release);
-    shared.base_frame.store(frame, Ordering::Relaxed);
+    shared.seek_frame.store(frame, Ordering::Relaxed);
     shared.flush.store(true, Ordering::Release);
     let deadline = Instant::now() + Duration::from_secs(1);
     while shared.flush.load(Ordering::Acquire) && Instant::now() < deadline {

@@ -199,6 +199,37 @@ impl Session {
         })
     }
 
+    pub async fn search_tracks(&self, query: &str, limit: u32) -> Result<Vec<TrackSummary>, TidalError> {
+        use tidlers::client::models::search::config::{SearchConfig, SearchType};
+        let r = self
+            .client
+            .search(SearchConfig {
+                query: query.to_string(),
+                include_contributors: false,
+                include_did_you_mean: false,
+                include_user_playlists: false,
+                supports_user_data: false,
+                types: vec![SearchType::Tracks],
+                limit,
+                offset: 0,
+            })
+            .await?;
+        Ok(r.tracks
+            .map(|t| t.items)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|t| TrackSummary {
+                id: t.id,
+                title: t.title,
+                artist: t.artists.first().and_then(|a| a.name.clone()).unwrap_or_default(),
+                album: t.album.map(|a| a.title),
+                duration_secs: t.duration,
+                audio_quality: t.audio_quality.unwrap_or_default(),
+                media_tags: t.media_metadata.map(|m| m.tags).unwrap_or_default(),
+            })
+            .collect())
+    }
+
     pub async fn playback_info(&self, id: u64, quality: Quality) -> Result<PlaybackInfo, TidalError> {
         let config = TrackPlaybackInfoConfig {
             audio_quality: Some(quality.to_tidlers()),

@@ -87,6 +87,8 @@ pub async fn run(
     let play_start = Instant::now();
     let mut steps = steps.into_iter().peekable();
     let mut last_report = Instant::now();
+    let mut seeks_expected = 0u64;
+    let mut last_underruns = 0u64;
     loop {
         let elapsed = play_start.elapsed().as_secs_f64();
         while let Some((at, _)) = steps.peek() {
@@ -106,28 +108,24 @@ pub async fn run(
                     return report_end(&playback);
                 }
             };
-            // Wait until the position actually moves somewhere new.
-            let t = Instant::now();
-            let mut after = playback.position_secs();
-            if label.starts_with("seek") || label.starts_with("forward") || label.starts_with("back") {
-                while (after - before).abs() < 0.5 && t.elapsed() < Duration::from_secs(10) {
-                    tokio::time::sleep(Duration::from_millis(2)).await;
-                    after = playback.position_secs();
+            if matches!(label.split(' ').next(), Some("seek" | "forward" | "back")) {
+                // Landed: the callback has flushed. Audible: frames flow again.
+                let t = Instant::now();
+                while playback.seeks_done() < seeks_expected + 1 && t.elapsed() < Duration::from_secs(10) {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
                 }
-                // Then until audio is flowing at the new place.
+                seeks_expected += 1;
+                let landed_ms = t.elapsed().as_millis();
                 let landed = playback.position_secs();
-                let t2 = Instant::now();
-                while playback.position_secs() <= landed + 0.001 && t2.elapsed() < Duration::from_secs(10) {
-                    tokio::time::sleep(Duration::from_millis(2)).await;
+                while playback.frames_since_seek() == 0 && t.elapsed() < Duration::from_secs(10) {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
                 }
                 println!(
-                    "[{:6.2}] {label}: {} -> {}, landed in {} ms, audio again after {} ms",
-                    elapsed, fmt_time(before), fmt_time(landed),
-                    t.elapsed().as_millis() - t2.elapsed().as_millis(),
-                    t.elapsed().as_millis()
+                    "[{:6.2}] {label}: {} -> {}, landed after {landed_ms} ms, audible after {} ms",
+                    elapsed, fmt_time(before), fmt_time(landed), t.elapsed().as_millis()
                 );
             } else {
-                println!("[{:6.2}] {label} at {}", elapsed, fmt_time(after));
+                println!("[{:6.2}] {label} at {}", elapsed, fmt_time(playback.position_secs()));
             }
         }
         if let Some(e) = playback.error() {
@@ -141,9 +139,16 @@ pub async fn run(
             println!("Time limit reached at {}", fmt_time(playback.position_secs()));
             return report_end(&playback);
         }
-        if last_report.elapsed() >= Duration::from_secs(10) {
+        if last_report.elapsed() >= Duration::from_secs(1) {
             last_report = Instant::now();
-            println!("[{:6.2}] position {}", play_start.elapsed().as_secs_f64(), fmt_time(playback.position_secs()));
+            let u = playback.underruns();
+            if u != last_underruns || play_start.elapsed().as_secs() % 10 == 0 {
+                println!(
+                    "[{:6.2}] position {}, underruns {}",
+                    play_start.elapsed().as_secs_f64(), fmt_time(playback.position_secs()), u
+                );
+                last_underruns = u;
+            }
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }

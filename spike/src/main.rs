@@ -25,6 +25,7 @@ tidality-spike <command>
   login-pkce-start             PKCE login, step 1: prints the login URL.
   login-pkce-finish <url>      PKCE login, step 2: paste the URL the browser ended on.
   whoami [--session S]         Refresh the token, show user and subscription.
+  search <query> [--session S]  List matching tracks with their tiers.
   resolve <track-id> [--session S] [--dump DIR]
                                Request all four tiers and report what TIDAL returns.
   play <track-id> <tier> [--session S] [--volume V] [--script SCRIPT] [--seconds N]
@@ -184,6 +185,17 @@ async fn main() -> Result<()> {
             let session = open_session(&args).await?;
             let (kind, best) = session.subscription().await?;
             println!("Subscription: {kind}, highest sound quality: {best}");
+        }
+        "search" => {
+            let query = args.get(1).ok_or_else(|| anyhow!("missing query"))?;
+            let session = open_session(&args).await?;
+            for t in session.search_tracks(query, 15).await? {
+                println!(
+                    "{}  {} by {} ({}:{:02}), {} [{}]",
+                    t.id, t.title, t.artist, t.duration_secs / 60, t.duration_secs % 60,
+                    t.audio_quality, t.media_tags.join(", ")
+                );
+            }
         }
         "resolve" => {
             let id = parse_track_id(args.get(1))?;
