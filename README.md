@@ -2,7 +2,7 @@
 
 A lightweight, screen-reader-accessible TIDAL desktop client for Windows and macOS, written in Rust.
 
-Status: **Phase 5 (settings, packaging, updates)**. The app logs in, opens on your collection, searches tracks, albums, artists and playlists, browses TIDAL's Home and Explore pages, artist pages, mixes and radio, opens tidal.com links, and plays through a queue at up to Hi-Res, gaplessly where the format allows. It edits your collection and playlists. Shortcuts can be changed, a few work from any program, and media keys work. It picks an output device, offers WASAPI exclusive mode on Windows, keeps its login in the system's credential store, comes as an installer, a portable zip and a macOS disk image, and updates itself. A player view with buttons comes next.
+Status: **Phase 6 (player view)**. The app logs in, opens on your collection, searches tracks, albums, artists and playlists, browses TIDAL's Home and Explore pages, artist pages, mixes and radio, opens tidal.com links, and plays through a queue at up to Hi-Res, gaplessly where the format allows. It edits your collection and playlists. Shortcuts can be changed, a few work from any program, and media keys work. It picks an output device, offers WASAPI exclusive mode on Windows, keeps its login in the system's credential store, comes as an installer, a portable zip and a macOS disk image, and updates itself. A player view has buttons for playback, and lossless tracks are checked for padded bits, upsampling and lossy sources.
 
 ## Downloading
 
@@ -87,10 +87,11 @@ The login's tokens go into Windows' Credential Manager or the macOS keychain, un
 | Ctrl+E | Explore: genres, moods, decades, new music |
 | Ctrl+N | New releases from the artists you follow |
 | Ctrl+Comma | Settings (not changeable) |
+| Ctrl+B | The player view, or back to the lists |
 | Enter on a result | Play the list from this track on, or open an album, playlist, mix, artist page or section |
 | Shift+Enter on a result | Add it to the end of the queue (a whole album or playlist too) |
 | Ctrl+Enter on a result | Play it next |
-| Backspace or Alt+Left | Back to the previous list |
+| Backspace or Alt+Left | Back to the previous list, or from the player view to the lists |
 | Ctrl+F | Go to the search field |
 | Ctrl+U | Go to the queue, on the current track |
 | Enter, Delete, Space in the queue | Play that track, take it out, pause or resume |
@@ -142,7 +143,17 @@ Home's sections have no *Show all…* yet: TIDAL serves those lists from an API 
 
 **The queue** sits between the results and *Now playing*. Its current track starts with "Playing:", "Paused:" or "Stopped:". Rows change without being read out again; track changes are spoken. When the next track has the same sample rate and channels, it is lined up 20 seconds before the end and follows without a gap; otherwise there is a short break while the output reopens. The queue isn't kept when Tidality closes yet. *Queue, Clear the queue* empties it, except for a track that is playing.
 
-The *Now playing* field (Tab to it) has the track, album, the format as it arrives ("24-bit / 96 kHz FLAC") and where the sound goes. Track changes, results and errors are spoken; nothing is spoken while a track just plays. *Player, Quality* picks the tier asked for first (Hi-Res by default); lower ones are tried when a tier can't be played. *Low* is HE-AAC, which Tidality can't decode yet, so nothing plays at that setting.
+The *Now playing* field (Tab to it) has the track, album, the format as it arrives ("24-bit / 96 kHz FLAC") and where the sound goes, and for a lossless track, about 20 seconds in, a content check (see below). Track changes, results and errors are spoken; nothing is spoken while a track just plays. *Player, Quality* picks the tier asked for first (Hi-Res by default); lower ones are tried when a tier can't be played. *Low* is HE-AAC, which Tidality can't decode yet, so nothing plays at that setting.
+
+**The player view** (Ctrl+B, or *View, Player view*) shows the player's controls in place of the lists: *Now playing*, the buttons *Previous*, *Play* or *Pause*, *Stop* and *Next*, a *Shuffle* check box, a *Repeat* choice and a *Volume* slider (Up and Right louder, Page Up and Page Down by 10). They follow the menus and keys, and the other way round; none of them speaks, as the screen reader reads the new state. Ctrl+B, Backspace or Alt+Left go back to the lists, to where the focus was. Commands that go to a list (the queue, search, your collection, a page, an album) show the lists first. In the player view, *Add to my collection*, *Add to playlist*, *Go to album*, *Go to artist* and *Radio* work on the track playing.
+
+**Content check.** While a lossless track plays, Tidality looks at its samples for signs that the file holds less than its format says, and puts the result in *Now playing*, without speaking it:
+
+- *Only 16 of its 24 bits carry sound*: a 24-bit file whose last 8 bits are always zero. This is exact.
+- *Nothing above 22 kHz, likely upsampled from 44.1 kHz*: a Hi-Res file with nothing above what a CD-rate recording holds.
+- *Cut off at 16 kHz, likely made from a lossy file such as MP3*: the steep edge MP3 and AAC encoders leave, below 19.8 kHz.
+
+The last two are clues, not proof: some genuine masters were made at 48 kHz, and some old recordings have little above 16 kHz anyway. A 320 kbit/s MP3, cut at 20 kHz, is too close to a CD's own edge to tell. The check averages 40 windows of the track's first 20 seconds or so, and costs a few milliseconds per track.
 
 ## Using the spike
 
@@ -165,7 +176,8 @@ The binary is `target/release/tidality-spike`. Run it with no arguments for the 
 3. `tidality-spike search "artist title"` lists tracks with their tiers.
 4. `tidality-spike resolve <id>` reports what TIDAL returns for all four tiers.
 5. `tidality-spike page explore`, `page home`, `page artist <id>`, `radio track <id>` and `link "<tidal.com link>"` show what the discovery code reads, without changing anything.
-6. `tidality-spike play <id> HI_RES_LOSSLESS --volume 0.2 --script "10:fwd=30,20:back=5,30:seek=120,40:stop"` plays the track with scripted seeks, reporting position, seek times and underruns.
+6. `tidality-spike inspect HI_RES_LOSSLESS <id> <id>…` runs the content check on each track, silently, decoding only as far as it needs.
+7. `tidality-spike play <id> HI_RES_LOSSLESS --volume 0.2 --script "10:fwd=30,20:back=5,30:seek=120,40:stop"` plays the track with scripted seeks, reporting position, seek times and underruns.
 
 The spike keeps the login, tokens included, as a plain file in the config folder. The app moves the tokens into the system credential store the first time it starts with that folder.
 
