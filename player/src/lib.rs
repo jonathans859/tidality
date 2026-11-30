@@ -8,6 +8,7 @@ mod direct;
 pub mod fmp4;
 pub mod manifest;
 mod playback;
+pub mod queue;
 mod source;
 
 pub use dash::{DashSource, DashStats};

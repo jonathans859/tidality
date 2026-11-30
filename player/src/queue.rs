@@ -1,0 +1,428 @@
+//! The play queue: what plays, in which order, and what comes next.
+//!
+//! Plain data with no I/O, generic over the item, so a front end or an FFI layer can
+//! keep one too. Every entry gets an id that stays the same through reordering,
+//! shuffling and removals, so a list showing the queue can keep its selection on it.
+
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Repeat {
+    #[default]
+    Off,
+    /// Start again at the top after the last entry.
+    All,
+    /// Play the current entry again when it ends. Next and Previous still move.
+    One,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Entry<T> {
+    pub id: u64,
+    pub item: T,
+}
+
+/// Where the queue stands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Position {
+    /// This index is the current entry.
+    At(usize),
+    /// Nothing in the queue is current; the next entry is at this index (it may be the
+    /// length, then nothing follows). The current entry was removed, or nothing played yet.
+    Before(usize),
+}
+
+#[derive(Debug, Clone)]
+pub struct Queue<T> {
+    entries: Vec<Entry<T>>,
+    position: Position,
+    next_id: u64,
+    shuffle: bool,
+    /// While shuffled: the ids in the order they had before, to go back to.
+    unshuffled: Vec<u64>,
+    repeat: Repeat,
+    rng: u64,
+}
+
+impl<T: Clone> Queue<T> {
+    /// An empty queue. `seed` only drives shuffling; any value works.
+    pub fn new(seed: u64) -> Self {
+        Self {
+            entries: Vec::new(),
+            position: Position::Before(0),
+            next_id: 1,
+            shuffle: false,
+            unshuffled: Vec::new(),
+            repeat: Repeat::Off,
+            rng: seed | 1,
+        }
+    }
+
+    pub fn entries(&self) -> &[Entry<T>] {
+        &self.entries
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn shuffle(&self) -> bool {
+        self.shuffle
+    }
+
+    pub fn repeat(&self) -> Repeat {
+        self.repeat
+    }
+
+    pub fn set_repeat(&mut self, repeat: Repeat) {
+        self.repeat = repeat;
+    }
+
+    pub fn current(&self) -> Option<&Entry<T>> {
+        match self.position {
+            Position::At(i) => self.entries.get(i),
+            Position::Before(_) => None,
+        }
+    }
+
+    pub fn current_id(&self) -> Option<u64> {
+        self.current().map(|e| e.id)
+    }
+
+    pub fn get(&self, id: u64) -> Option<&Entry<T>> {
+        self.entries.iter().find(|e| e.id == id)
+    }
+
+    fn index_of(&self, id: u64) -> Option<usize> {
+        self.entries.iter().position(|e| e.id == id)
+    }
+
+    fn wrap(&mut self, items: impl IntoIterator<Item = T>) -> Vec<Entry<T>> {
+        items
+            .into_iter()
+            .map(|item| {
+                let id = self.next_id;
+                self.next_id += 1;
+                Entry { id, item }
+            })
+            .collect()
+    }
+
+    /// Replaces everything with `items`, `start` becoming current. With shuffle on,
+    /// `start` goes first and the rest is shuffled. Returns the new current id.
+    pub fn replace(&mut self, items: Vec<T>, start: usize) -> Option<u64> {
+        self.entries = self.wrap(items);
+        self.unshuffled.clear();
+        if self.entries.is_empty() {
+            self.position = Position::Before(0);
+            return None;
+        }
+        let start = start.min(self.entries.len() - 1);
+        self.position = Position::At(start);
+        if self.shuffle {
+            self.unshuffled = self.entries.iter().map(|e| e.id).collect();
+            let first = self.entries.remove(start);
+            self.entries.insert(0, first);
+            self.position = Position::At(0);
+            self.shuffle_after(0);
+        }
+        self.current_id()
+    }
+
+    /// Adds `items` at the end. Returns their ids.
+    pub fn append(&mut self, items: Vec<T>) -> Vec<u64> {
+        let new = self.wrap(items);
+        let ids = new.iter().map(|e| e.id).collect::<Vec<_>>();
+        if self.shuffle {
+            self.unshuffled.extend(&ids);
+        }
+        self.entries.extend(new);
+        ids
+    }
+
+    /// Puts `items` right after the current entry, in their order. Returns their ids.
+    pub fn insert_next(&mut self, items: Vec<T>) -> Vec<u64> {
+        let new = self.wrap(items);
+        let ids = new.iter().map(|e| e.id).collect::<Vec<_>>();
+        let at = match self.position {
+            Position::At(i) => i + 1,
+            Position::Before(i) => i,
+        };
+        if self.shuffle {
+            // Unshuffling puts them after the current entry too.
+            let after = self.current_id().and_then(|id| self.unshuffled.iter().position(|u| *u == id));
+            let at = after.map_or(0, |p| p + 1);
+            self.unshuffled.splice(at..at, ids.iter().copied());
+        }
+        self.entries.splice(at..at, new);
+        ids
+    }
+
+    /// Takes an entry out. Removing the current one leaves nothing current, and the
+    /// entry after it next.
+    pub fn remove(&mut self, id: u64) -> Option<Entry<T>> {
+        let index = self.index_of(id)?;
+        let entry = self.entries.remove(index);
+        self.unshuffled.retain(|u| *u != id);
+        self.position = match self.position {
+            Position::At(i) if i == index => Position::Before(index),
+            Position::At(i) if i > index => Position::At(i - 1),
+            Position::Before(i) if i > index => Position::Before(i - 1),
+            p => p,
+        };
+        Some(entry)
+    }
+
+    /// Takes out everything but the current entry.
+    pub fn clear_others(&mut self) {
+        let keep = self.current().cloned();
+        self.unshuffled.clear();
+        match keep {
+            Some(entry) => {
+                if self.shuffle {
+                    self.unshuffled.push(entry.id);
+                }
+                self.entries = vec![entry];
+                self.position = Position::At(0);
+            }
+            None => {
+                self.entries.clear();
+                self.position = Position::Before(0);
+            }
+        }
+    }
+
+    /// Makes `id` current. Returns false if it isn't in the queue.
+    pub fn set_current(&mut self, id: u64) -> bool {
+        match self.index_of(id) {
+            Some(i) => {
+                self.position = Position::At(i);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Nothing is current any more; the queue goes on from where it was.
+    /// Empties the queue.
+    pub fn clear(&mut self) {
+        self.entries.clear();
+        self.unshuffled.clear();
+        self.position = Position::Before(0);
+    }
+
+    pub fn leave_current(&mut self) {
+        if let Position::At(i) = self.position {
+            self.position = Position::Before(i + 1);
+        }
+    }
+
+    /// What plays when the current entry ends by itself (Repeat One plays it again).
+    pub fn upcoming(&self) -> Option<u64> {
+        if self.repeat == Repeat::One
+            && let Some(id) = self.current_id()
+        {
+            return Some(id);
+        }
+        self.after_current()
+    }
+
+    /// What Next goes to.
+    pub fn after_current(&self) -> Option<u64> {
+        let next = match self.position {
+            Position::At(i) => i + 1,
+            Position::Before(i) => i,
+        };
+        match self.entries.get(next) {
+            Some(e) => Some(e.id),
+            None if self.repeat != Repeat::Off => self.entries.first().map(|e| e.id),
+            None => None,
+        }
+    }
+
+    /// What Previous goes to.
+    pub fn before_current(&self) -> Option<u64> {
+        let i = match self.position {
+            Position::At(i) | Position::Before(i) => i,
+        };
+        match i.checked_sub(1).and_then(|p| self.entries.get(p)) {
+            Some(e) => Some(e.id),
+            None if self.repeat != Repeat::Off => self.entries.last().map(|e| e.id),
+            None => None,
+        }
+    }
+
+    /// Turns shuffling on (the entries after the current one are shuffled) or off (the
+    /// order from before comes back, with entries added since at the end).
+    pub fn set_shuffle(&mut self, on: bool) {
+        if on == self.shuffle {
+            return;
+        }
+        self.shuffle = on;
+        if on {
+            self.unshuffled = self.entries.iter().map(|e| e.id).collect();
+            let from = match self.position {
+                Position::At(i) => i,
+                Position::Before(i) => i.saturating_sub(1),
+            };
+            self.shuffle_after(from);
+            return;
+        }
+        let current = self.current_id();
+        let rank = |id: u64, order: &[u64]| order.iter().position(|u| *u == id).unwrap_or(usize::MAX);
+        let order = std::mem::take(&mut self.unshuffled);
+        // A stable sort keeps entries added while shuffled in the order they came.
+        self.entries.sort_by_key(|e| rank(e.id, &order));
+        if let Some(id) = current {
+            self.set_current(id);
+        } else {
+            self.position = Position::Before(0);
+        }
+    }
+
+    /// Shuffles the entries after index `from` (Fisher-Yates over xorshift).
+    fn shuffle_after(&mut self, from: usize) {
+        let start = from + 1;
+        if start >= self.entries.len() {
+            return;
+        }
+        let tail = &mut self.entries[start..];
+        for i in (1..tail.len()).rev() {
+            self.rng ^= self.rng << 13;
+            self.rng ^= self.rng >> 7;
+            self.rng ^= self.rng << 17;
+            let j = (self.rng % (i as u64 + 1)) as usize;
+            tail.swap(i, j);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn queue(n: u32) -> Queue<u32> {
+        let mut q = Queue::new(7);
+        q.replace((0..n).collect(), 0);
+        q
+    }
+
+    fn items(q: &Queue<u32>) -> Vec<u32> {
+        q.entries().iter().map(|e| e.item).collect()
+    }
+
+    fn item(q: &Queue<u32>, id: Option<u64>) -> Option<u32> {
+        id.and_then(|id| q.get(id)).map(|e| e.item)
+    }
+
+    #[test]
+    fn plays_through_and_stops_at_the_end() {
+        let mut q = queue(3);
+        assert_eq!(q.current().map(|e| e.item), Some(0));
+        assert_eq!(item(&q, q.upcoming()), Some(1));
+        q.set_current(q.upcoming().unwrap());
+        q.set_current(q.upcoming().unwrap());
+        assert_eq!(q.current().map(|e| e.item), Some(2));
+        assert_eq!(q.upcoming(), None);
+        assert_eq!(item(&q, q.before_current()), Some(1));
+    }
+
+    #[test]
+    fn repeat_all_wraps_and_repeat_one_stays() {
+        let mut q = queue(2);
+        q.set_current(q.after_current().unwrap());
+        q.set_repeat(Repeat::All);
+        assert_eq!(item(&q, q.upcoming()), Some(0));
+        q.set_repeat(Repeat::One);
+        assert_eq!(item(&q, q.upcoming()), Some(1));
+        assert_eq!(item(&q, q.after_current()), Some(0), "Next still moves on");
+    }
+
+    #[test]
+    fn starts_where_asked() {
+        let mut q = Queue::new(1);
+        q.replace(vec![10, 11, 12], 1);
+        assert_eq!(q.current().map(|e| e.item), Some(11));
+        assert_eq!(item(&q, q.before_current()), Some(10));
+    }
+
+    #[test]
+    fn insert_next_goes_after_the_current_entry() {
+        let mut q = queue(3);
+        q.append(vec![9]);
+        q.insert_next(vec![7, 8]);
+        assert_eq!(items(&q), [0, 7, 8, 1, 2, 9]);
+    }
+
+    #[test]
+    fn removing_the_current_entry_keeps_the_place() {
+        let mut q = queue(3);
+        q.set_current(q.entries()[1].id);
+        q.remove(q.entries()[1].id);
+        assert_eq!(q.current(), None);
+        assert_eq!(item(&q, q.upcoming()), Some(2));
+        assert_eq!(item(&q, q.before_current()), Some(0));
+    }
+
+    #[test]
+    fn removing_an_earlier_entry_keeps_the_current_one() {
+        let mut q = queue(3);
+        q.set_current(q.entries()[2].id);
+        q.remove(q.entries()[0].id);
+        assert_eq!(q.current().map(|e| e.item), Some(2));
+    }
+
+    #[test]
+    fn shuffle_keeps_everything_and_unshuffle_restores() {
+        let mut q = queue(20);
+        q.set_current(q.entries()[3].id);
+        q.set_shuffle(true);
+        assert_eq!(&items(&q)[..4], [0, 1, 2, 3], "played and current entries stay put");
+        assert_ne!(&items(&q)[4..], (4..20).collect::<Vec<_>>(), "the rest moved");
+        let mut sorted = items(&q);
+        sorted.sort_unstable();
+        assert_eq!(sorted, (0..20).collect::<Vec<_>>());
+        q.append(vec![99]);
+        q.set_shuffle(false);
+        let mut expected: Vec<u32> = (0..20).collect();
+        expected.push(99);
+        assert_eq!(items(&q), expected);
+        assert_eq!(q.current().map(|e| e.item), Some(3));
+    }
+
+    #[test]
+    fn replace_while_shuffled_starts_with_the_chosen_entry() {
+        let mut q = Queue::new(3);
+        q.set_shuffle(true);
+        q.replace((0..10).collect(), 5);
+        assert_eq!(items(&q)[0], 5);
+        assert_eq!(q.current().map(|e| e.item), Some(5));
+        q.set_shuffle(false);
+        assert_eq!(items(&q), (0..10).collect::<Vec<_>>());
+        assert_eq!(q.current().map(|e| e.item), Some(5));
+    }
+
+    #[test]
+    fn ids_survive_reordering() {
+        let mut q = queue(10);
+        let ids: Vec<u64> = q.entries().iter().map(|e| e.id).collect();
+        q.set_shuffle(true);
+        for (n, id) in ids.iter().enumerate() {
+            assert_eq!(q.get(*id).map(|e| e.item), Some(n as u32));
+        }
+    }
+
+    #[test]
+    fn clear_keeps_only_the_current_entry() {
+        let mut q = queue(5);
+        q.set_current(q.entries()[2].id);
+        q.clear_others();
+        assert_eq!(items(&q), [2]);
+        assert_eq!(q.upcoming(), None);
+    }
+}
