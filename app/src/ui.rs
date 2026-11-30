@@ -6,6 +6,7 @@
 //! the system-wide hotkeys and the media keys answer through one channel that a timer
 //! drains.
 
+mod add_to_playlist;
 mod items;
 mod settings;
 
@@ -23,7 +24,7 @@ use quiet_list::{QuietList, Select};
 use souvlaki::{MediaControlEvent, SeekDirection};
 use tidality_core::{
     ArtistItem, CollectionKind, Command, Container, Engine, Entry, Event as CoreEvent, EventSink, ExclusiveFailure,
-    Failure, Favorite, Link, Listing, NowPlaying, Page, PageLink, Quality, QueueView, Repeat, SearchResults, Settings,
+    Failure, Favorite, FolderItem, Link, Listing, NowPlaying, Page, PageLink, Quality, QueueView, Repeat, SearchResults, Settings,
     TrackItem, TrackSource,
 };
 use ship_shape::UpdaterConfig;
@@ -171,7 +172,8 @@ enum Screen {
     /// One of TIDAL's pages, listing its sections.
     Page { page: Page },
     /// A section of a page; `more` is listed last, as "Show all".
-    Section { title: String, entries: Vec<Entry>, more: Option<PageLink> },
+    /// `folder`: the playlist folder it lists, if it does.
+    Section { title: String, entries: Vec<Entry>, more: Option<PageLink>, folder: Option<FolderItem> },
 }
 
 struct Place {
@@ -314,6 +316,13 @@ struct State {
     menu_artists: Vec<ArtistItem>,
     /// Waiting for the user's playlists, to ask which one these go into.
     pending_playlist_add: Option<TrackSource>,
+    /// The user's playlist folders, as the playlists were last listed.
+    folders: Vec<FolderItem>,
+    /// The folder being opened, for the screen that shows it.
+    open_folder: Option<FolderItem>,
+    /// The playlists are being read again after a change of ours: no summary when they
+    /// come, and with a folder id, that folder is selected.
+    quiet_playlists: Option<Option<String>>,
     /// As the engine last reported them, for the Settings dialog.
     settings: Settings,
     updater: Arc<UpdaterConfig>,
@@ -323,9 +332,6 @@ struct State {
     update_quit: Arc<AtomicBool>,
     /// The last reason exclusive mode failed, said once rather than with every track.
     exclusive_said: Option<ExclusiveFailure>,
-    /// A text window to open (title, text) once the event that brought it is handled.
-    text_window: Option<(String, String)>,
-    text_timer: Option<&'static Timer<Frame>>,
 }
 
 impl State {
@@ -439,25 +445,23 @@ fn build(
         favorites: HashSet::new(),
         menu_artists: Vec::new(),
         pending_playlist_add: None,
+        folders: Vec::new(),
+        open_folder: None,
+        quiet_playlists: None,
         settings: Settings::default(),
         updater: updates::config(install),
         update_found: None,
         update_quit: Arc::new(AtomicBool::new(false)),
         exclusive_said: None,
-        text_window: None,
-        text_timer: None,
     }));
 
     bind(ui, &state);
     let timer = poll(ui, &state, rx);
-    let text_timer = text_window_timer(ui, &state);
-    state.borrow_mut().text_timer = Some(text_timer);
     {
         let state = state.clone();
         ui.frame.on_close(move |event| {
             // A leaked timer firing during teardown would touch destroyed widgets.
             timer.stop();
-            text_timer.stop();
             let mut st = state.borrow_mut();
             st.hotkeys = None;
             st.media = None;
@@ -961,9 +965,14 @@ fn say(ui: &Ui, text: &str, priority: Option<Priority>) {
     ui.frame.set_status_text(text, 0);
     ui.panel.layout();
     if let Some(p) = priority {
-        live_region::announce_with_priority(ui.status, text, p);
+        announce(ui.status, text, p);
     }
     tracing::info!("status: {text}");
+}
+
+/// Has the screen reader speak `text`, through `label`, a control of the window in front.
+fn announce(label: StaticText, text: &str, p: Priority) {
+    live_region::announce_with_priority(label, text, p);
 }
 
 fn message(parent: &dyn WxWidget, text: &str) {
@@ -1610,28 +1619,6 @@ fn poll(ui: Ui, state: &Rc<RefCell<State>>, rx: Receiver<Incoming>) -> &'static 
     timer
 }
 
-/// Opens `State::text_window` from a timer of its own. Opened while the poll timer handles an
-/// event, the window's modal loop would hold that handler: events would wait, and wxDragon
-/// would log every tick it skips.
-fn text_window_timer(ui: Ui, state: &Rc<RefCell<State>>) -> &'static Timer<Frame> {
-    let timer: &'static Timer<Frame> = Box::leak(Box::new(Timer::new(&ui.frame)));
-    let state = state.clone();
-    timer.on_tick(move |_| {
-        let window = state.borrow_mut().text_window.take();
-        if let Some((title, text)) = window {
-            wx_utils::show_text(&ui.frame, &title, &text);
-        }
-    });
-    timer
-}
-
-fn show_text_later(st: &mut State, title: String, text: String) {
-    st.text_window = Some((title, text));
-    if let Some(timer) = st.text_timer {
-        timer.start(1, true);
-    }
-}
-
 fn handle(ui: &Ui, state: &Rc<RefCell<State>>, event: CoreEvent) {
     tracing::debug!("event {event:?}");
     match event {
@@ -1749,6 +1736,8 @@ fn handle(ui: &Ui, state: &Rc<RefCell<State>>, event: CoreEvent) {
             st.collection_loading.clear();
             st.favorites.clear();
             st.pending_playlist_add = None;
+            st.folders.clear();
+            st.quiet_playlists = None;
             st.now = None;
             st.loading = false;
             if let Some(m) = st.media.as_mut() {
@@ -1817,7 +1806,8 @@ fn handle(ui: &Ui, state: &Rc<RefCell<State>>, event: CoreEvent) {
                 let section = page.sections.remove(0);
                 let title = if page.title.is_empty() { s::section_title(&section).to_owned() } else { page.title };
                 let summary = s::section_opened(&title, section.entries.len());
-                (Screen::Section { title, entries: section.entries, more: section.more }, summary)
+                let folder = st.open_folder.take();
+                (Screen::Section { title, entries: section.entries, more: section.more, folder }, summary)
             } else {
                 let summary = s::page_opened(&page);
                 (Screen::Page { page }, summary)
@@ -1830,12 +1820,17 @@ fn handle(ui: &Ui, state: &Rc<RefCell<State>>, event: CoreEvent) {
             say(ui, &summary, Some(Priority::Low));
         }
         CoreEvent::Lyrics { track, lyrics } => match lyrics {
-            Some(text) => show_text_later(&mut state.borrow_mut(), s::lyrics_title(&track), text),
+            Some(text) => items::show_text(ui, state, s::lyrics_title(&track), text),
             None => say(ui, s::NO_LYRICS, Some(Priority::Medium)),
         },
         CoreEvent::CollectionOpened { kind, listing, .. } => items::collection_opened(ui, state, kind, listing),
         CoreEvent::FavoriteSet { item, on } => items::favorite_set(ui, state, item, on),
-        CoreEvent::OwnPlaylists(playlists) => items::own_playlists(ui, state, playlists),
+        CoreEvent::OwnPlaylists { choices, tracks } => items::own_playlists(ui, state, choices, tracks),
+        CoreEvent::RemovedTracks { playlist, positions } => {
+            // The dialog it was done from has said so.
+            items::removed_from_playlist(ui, state, &playlist, &positions, None);
+        }
+        CoreEvent::FoldersChanged(change) => items::folders_changed(ui, state, change),
         CoreEvent::AddedToPlaylist { playlist, count, .. } => {
             items::playlists_changed(state);
             say(ui, &s::added_to_playlist(&playlist, count), Some(Priority::Medium));
@@ -1845,7 +1840,7 @@ fn handle(ui: &Ui, state: &Rc<RefCell<State>>, event: CoreEvent) {
             say(ui, &s::playlist_created(&playlist), Some(Priority::Low));
         }
         CoreEvent::RemovedFromPlaylist { playlist, index, .. } => {
-            items::removed_from_playlist(ui, state, &playlist, index);
+            items::removed_from_playlist(ui, state, &playlist, &[index], Some(Priority::Medium));
         }
         CoreEvent::Loading(track) => {
             state.borrow_mut().loading = true;
@@ -1993,6 +1988,9 @@ fn failed(ui: &Ui, state: &Rc<RefCell<State>>, failure: &Failure) {
         }
         Failure::OpenCollection { kind, .. } => {
             st.collection_loading.remove(kind);
+            if *kind == CollectionKind::Playlists {
+                st.quiet_playlists = None;
+            }
             if matches!(st.top().screen, Screen::Collection) {
                 fill_list(ui, &mut st);
             }
@@ -2169,7 +2167,7 @@ fn fill_list(ui: &Ui, st: &mut State) {
             let rows = bio.into_iter().chain(page.sections.iter().map(s::section_row)).collect();
             (s::page_label(s::page_title(page)), rows, true)
         }
-        Screen::Section { title, entries, more } => {
+        Screen::Section { title, entries, more, .. } => {
             let mixed = entries.windows(2).any(|w| std::mem::discriminant(&w[0]) != std::mem::discriminant(&w[1]));
             let mut rows: Vec<String> = entries.iter().map(|e| s::entry_row(e, mixed)).collect();
             if more.is_some() {
@@ -2241,7 +2239,7 @@ fn open_section(ui: &Ui, state: &Rc<RefCell<State>>) -> bool {
         if row == 0 {
             let (title, text) = (s::biography_title(s::page_title(page)), bio.clone());
             drop(st);
-            wx_utils::show_text(&ui.frame, &title, &text);
+            items::show_text(ui, state, title, text);
             return true;
         }
         row -= 1;
@@ -2249,7 +2247,7 @@ fn open_section(ui: &Ui, state: &Rc<RefCell<State>>) -> bool {
     let Some(section) = page.sections.get(row) else { return true };
     let title = s::section_title(section).to_owned();
     let summary = s::section_opened(&title, section.entries.len());
-    let screen = Screen::Section { title, entries: section.entries.clone(), more: section.more.clone() };
+    let screen = Screen::Section { title, entries: section.entries.clone(), more: section.more.clone(), folder: None };
     st.open_request = None;
     st.stack.push(Place { screen, selection: 0 });
     fill_list(ui, &mut st);

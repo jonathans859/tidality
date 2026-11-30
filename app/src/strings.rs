@@ -3,9 +3,9 @@
 //! English only for now. Labels use `&` for the Alt-key mnemonic; screen readers drop it
 //! from the name.
 
-use tidality_core::{FolderItem,
-    AlbumItem, ArtistItem, AudioFormat, CollectionKind, Container, Entry, Failure, LoginKind, MixItem, NowPlaying,
-    Page, PlayFailure, PlaylistItem, Quality, Repeat, SearchResults, Section, TrackItem, ExclusiveFailure, UpdateChannel,
+use tidality_core::{
+    AlbumItem, ArtistItem, AudioFormat, CollectionKind, Container, Entry, Failure, FolderChange, FolderItem, LoginKind,
+    MixItem, NowPlaying, Page, PlayFailure, PlaylistChoice, PlaylistItem, Quality, Repeat, SearchResults, Section, TrackItem, ExclusiveFailure, UpdateChannel,
     Finding, Inspection,
 };
 
@@ -441,8 +441,91 @@ pub const PLAYLIST_NEW_NAME: &str = "Name of the new playlist:";
 pub const PLAYLIST_LOADING: &str = "Getting your playlists\u{2026}";
 pub const PLAYLIST_NOT_YOURS: &str = "This playlist isn't yours, so tracks can't be removed from it.";
 
-pub fn playlist_choice(p: &PlaylistItem) -> String {
-    playlist_row(p)
+pub const PLAYLIST_ADD: &str = "&Add";
+pub const PLAYLIST_REMOVE_TRACK: &str = "&Remove it from this playlist";
+pub const PLAYLIST_REMOVE_TRACKS: &str = "&Remove them from this playlist";
+pub const PLAYLIST_ADD_AGAIN: &str = "Add &again";
+pub const PLAYLIST_DONT_ADD: &str = "&Don't add";
+
+/// A playlist offered to add `adding` tracks to, with how many of them it has already.
+pub fn playlist_choice(c: &PlaylistChoice, adding: usize) -> String {
+    let row = playlist_row(&c.playlist);
+    let copies = c.found.len();
+    let distinct = c.found.iter().map(|(_, id)| id).collect::<std::collections::HashSet<_>>().len();
+    match (copies, adding) {
+        (0, _) => row,
+        (1, 1) => format!("{row} \u{2013} has this track"),
+        (n, 1) => format!("{row} \u{2013} has this track {n} times"),
+        _ if distinct >= adding => format!("{row} \u{2013} has all of these tracks"),
+        _ => format!("{row} \u{2013} has {distinct} of these tracks"),
+    }
+}
+
+pub fn already_in(track: &str, p: &PlaylistItem) -> String {
+    format!("\u{201c}{track}\u{201d} is already in {}. Add it again?", p.title)
+}
+
+pub fn all_already_in(n: usize, p: &PlaylistItem) -> String {
+    format!("All {n} tracks are already in {}. Add them again?", p.title)
+}
+
+pub fn some_already_in(there: usize, n: usize, p: &PlaylistItem) -> String {
+    let verb = if there == 1 { "is" } else { "are" };
+    format!("{there} of these {n} tracks {verb} already in {}.", p.title)
+}
+
+pub fn add_only_new(n: usize) -> String {
+    if n == 1 { "Add only the &new one".to_owned() } else { format!("Add only the &{n} new ones") }
+}
+
+pub fn add_all(n: usize) -> String {
+    format!("Add &all {n}")
+}
+
+pub const CTX_NEW_FOLDER: &str = "New &folder\u{2026}";
+pub const CTX_RENAME_FOLDER: &str = "Re&name folder\u{2026}";
+pub const CTX_DELETE_FOLDER: &str = "Delete folder\u{2026}";
+pub const CTX_MOVE_TO_FOLDER: &str = "&Move to folder\u{2026}";
+pub const FOLDER_NEW_TITLE: &str = "New folder";
+pub const FOLDER_NEW_NAME: &str = "Name of the new folder:";
+pub const FOLDER_RENAME_TITLE: &str = "Rename folder";
+pub const FOLDER_RENAME_NAME: &str = "New name of the folder:";
+pub const FOLDER_DELETE_TITLE: &str = "Delete folder";
+pub const MOVE_TITLE: &str = "Move to folder";
+pub const MOVE_TOP: &str = "Top level, out of any folder";
+pub const MOVE_NEW: &str = "New folder\u{2026}";
+
+pub fn move_prompt(p: &PlaylistItem) -> String {
+    format!("Move {} to:", p.title)
+}
+
+pub fn confirm_delete_folder(f: &FolderItem) -> String {
+    if f.count == 0 {
+        format!("Delete the empty folder {}?", f.name)
+    } else {
+        format!(
+            "Delete the folder {}? What's in it ({}) moves to the top level; no playlist is deleted.",
+            f.name,
+            count_of(f.count as usize, "item", "items")
+        )
+    }
+}
+
+pub fn folder_changed(change: &FolderChange) -> String {
+    let titles = |ps: &[PlaylistItem]| ps.iter().map(|p| p.title.as_str()).collect::<Vec<_>>().join(", ");
+    match change {
+        FolderChange::Created { folder, playlists } if playlists.is_empty() => format!("Folder {} made.", folder.name),
+        FolderChange::Created { folder, playlists } => format!("Folder {} made, with {} in it.", folder.name, titles(playlists)),
+        FolderChange::Renamed { name, .. } => format!("Folder renamed to {name}."),
+        FolderChange::Deleted { folder, moved: 0 } => format!("Folder {} deleted.", folder.name),
+        FolderChange::Deleted { folder, moved } => format!(
+            "Folder {} deleted. {} now at the top level.",
+            folder.name,
+            if *moved == 1 { "Its playlist is".to_owned() } else { format!("Its {moved} playlists are") }
+        ),
+        FolderChange::Moved { playlists, to: Some(f) } => format!("Moved {} to {}.", titles(playlists), f.name),
+        FolderChange::Moved { playlists, to: None } => format!("Moved {} to the top level.", titles(playlists)),
+    }
 }
 
 pub fn added_to_playlist(p: &PlaylistItem, count: usize) -> String {

@@ -2,17 +2,18 @@
 //! collection, playlists, and going to an album or artist.
 
 use std::cell::RefCell;
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::rc::Rc;
 
 use live_region::Priority;
 use tidality_core::{
-    FolderItem,
-    AlbumItem, ArtistItem, CollectionKind, Command, Container, Entry, Favorite, Listing, MixItem, PageLink, PageRef,
-    PlaylistItem, RadioSeed, TrackItem, TrackSource,
+    AlbumItem, ArtistItem, CollectionKind, Command, Container, Entry, Favorite, FolderChange, FolderItem, Listing, MixItem,
+    PageLink, PageRef, PlaylistChoice, PlaylistItem, RadioSeed, TrackItem, TrackSource,
 };
+use wx_utils::Answer;
 use wxdragon::prelude::*;
 
+use super::add_to_playlist::{self, Chosen};
 use super::{NO_ENTRY, Place, Screen, State, Ui, action_id, action_label, fill_list, say};
 use crate::keymap::Action;
 use crate::strings as s;
@@ -21,6 +22,10 @@ pub(super) const ID_CTX_PLAY: i32 = ID_HIGHEST + 10;
 pub(super) const ID_CTX_OPEN: i32 = ID_HIGHEST + 11;
 pub(super) const ID_CTX_REMOVE_QUEUED: i32 = ID_HIGHEST + 12;
 pub(super) const ID_CTX_REMOVE_LISTED: i32 = ID_HIGHEST + 13;
+const ID_CTX_NEW_FOLDER: i32 = ID_HIGHEST + 14;
+const ID_CTX_RENAME_FOLDER: i32 = ID_HIGHEST + 15;
+const ID_CTX_DELETE_FOLDER: i32 = ID_HIGHEST + 16;
+const ID_CTX_MOVE_TO_FOLDER: i32 = ID_HIGHEST + 17;
 /// One id per artist from here, for "Go to artist" with several.
 pub(super) const ID_CTX_ARTIST: i32 = ID_HIGHEST + 50;
 const MAX_ARTISTS: usize = 30;
@@ -34,7 +39,14 @@ const MAX_ARTISTS: usize = 30;
 /// So these run from a one-shot timer of their own.
 enum Later {
     ArtistMenu { on_queue: bool },
-    ChoosePlaylist(Vec<PlaylistItem>),
+    ChoosePlaylist { choices: Vec<PlaylistChoice>, tracks: Vec<TrackItem> },
+    /// Then moves these playlists into it.
+    NewFolder(Vec<PlaylistItem>),
+    RenameFolder(FolderItem),
+    DeleteFolder(FolderItem),
+    MoveToFolder(PlaylistItem),
+    /// A window of text to read: lyrics, a biography.
+    Text { title: String, text: String },
 }
 
 struct Deferred {
@@ -75,7 +87,12 @@ fn run(ui: &Ui, state: &Rc<RefCell<State>>, job: Later) {
                 ui.results.popup_menu(&mut menu, None);
             }
         }
-        Later::ChoosePlaylist(playlists) => choose_playlist(ui, state, playlists),
+        Later::ChoosePlaylist { choices, tracks } => choose_playlist(ui, state, choices, tracks),
+        Later::NewFolder(playlists) => new_folder(ui, state, playlists),
+        Later::RenameFolder(folder) => rename_folder(ui, state, folder),
+        Later::DeleteFolder(folder) => delete_folder(ui, state, folder),
+        Later::MoveToFolder(playlist) => move_to_folder(ui, state, playlist),
+        Later::Text { title, text } => wx_utils::show_text(&ui.frame, &title, &text),
     }
 }
 
@@ -173,7 +190,7 @@ pub(super) fn listed_item(ui: &Ui, st: &State) -> Option<Item> {
             },
         },
         Screen::Page { .. } => None,
-        Screen::Section { title, entries, more } => {
+        Screen::Section { title, entries, more, .. } => {
             if index == entries.len() {
                 // "Show all" goes by the section's name.
                 return more.clone().map(|mut link| {
@@ -295,6 +312,20 @@ pub(super) fn show_menu(ui: &Ui, state: &Rc<RefCell<State>>, on_queue: bool) {
     if !on_queue && own_playlist_shown(&st).is_some() && item.track().is_some() {
         second.push(MenuEntry::Plain(ID_CTX_REMOVE_LISTED, wx_utils::menu_label(s::CTX_REMOVE_FROM_PLAYLIST, "Delete")));
     }
+    let in_playlists = !on_queue && shows_collection(&st, CollectionKind::Playlists);
+    match &item {
+        Item::Folder(_) if in_playlists => {
+            second.push(MenuEntry::Plain(ID_CTX_RENAME_FOLDER, s::CTX_RENAME_FOLDER.to_owned()));
+            second.push(MenuEntry::Plain(ID_CTX_DELETE_FOLDER, wx_utils::menu_label(s::CTX_DELETE_FOLDER, "Delete")));
+        }
+        Item::Playlist(_) if in_playlists || (!on_queue && shown_folder(&st).is_some()) => {
+            second.push(MenuEntry::Plain(ID_CTX_MOVE_TO_FOLDER, s::CTX_MOVE_TO_FOLDER.to_owned()));
+        }
+        _ => {}
+    }
+    if in_playlists {
+        second.push(MenuEntry::Plain(ID_CTX_NEW_FOLDER, s::CTX_NEW_FOLDER.to_owned()));
+    }
 
     let mut third = Vec::new();
     if item.album().is_some() {
@@ -385,6 +416,19 @@ pub(super) fn menu_command(ui: &Ui, state: &Rc<RefCell<State>>, id: i32) -> bool
             }
         }
         ID_CTX_REMOVE_LISTED => remove_listed(ui, state),
+        ID_CTX_NEW_FOLDER => later(ui, state, Later::NewFolder(Vec::new())),
+        ID_CTX_RENAME_FOLDER | ID_CTX_DELETE_FOLDER => {
+            let item = listed_item(ui, &state.borrow());
+            if let Some(Item::Folder(f)) = item {
+                later(ui, state, if id == ID_CTX_RENAME_FOLDER { Later::RenameFolder(f) } else { Later::DeleteFolder(f) });
+            }
+        }
+        ID_CTX_MOVE_TO_FOLDER => {
+            let item = listed_item(ui, &state.borrow());
+            if let Some(Item::Playlist(p)) = item {
+                later(ui, state, Later::MoveToFolder(p));
+            }
+        }
         _ if (ID_CTX_ARTIST..ID_CTX_ARTIST + MAX_ARTISTS as i32).contains(&id) => {
             let artist = state.borrow().menu_artists.get((id - ID_CTX_ARTIST) as usize).cloned();
             if let Some(a) = artist {
@@ -404,8 +448,10 @@ pub(super) fn open_item(ui: &Ui, state: &Rc<RefCell<State>>, item: &Item) {
         }
         Item::Folder(folder) => {
             open_page(ui, state, PageRef::Folder(folder.clone()), &s::opening_page(&folder.name), false);
+            let mut st = state.borrow_mut();
             // Said when it turns out empty; the title comes with the page.
-            state.borrow_mut().open_names = Some(("", s::FOLDER_EMPTY));
+            st.open_names = Some(("", s::FOLDER_EMPTY));
+            st.open_folder = Some(folder.clone());
         }
         _ => {
             if let Some(c) = item.container() {
@@ -423,6 +469,7 @@ pub(super) fn open_page(ui: &Ui, state: &Rc<RefCell<State>>, page: PageRef, open
     st.open_request = Some(request);
     st.open_at_root = at_root;
     st.open_names = None;
+    st.open_folder = None;
     st.send(Command::OpenPage { request, page });
     drop(st);
     say(ui, opening, None);
@@ -496,6 +543,14 @@ fn shows_collection(st: &State, kind: CollectionKind) -> bool {
     matches!(st.top().screen, Screen::Collection) && st.collection_kind.collection() == kind
 }
 
+/// The playlist folder shown, if one is.
+fn shown_folder(st: &State) -> Option<&FolderItem> {
+    match &st.top().screen {
+        Screen::Section { folder, .. } => folder.as_ref(),
+        _ => None,
+    }
+}
+
 /// The collection and playlist commands of the keymap. Returns whether `action` was one.
 pub(super) fn act(ui: &Ui, state: &Rc<RefCell<State>>, action: Action) -> bool {
     match action {
@@ -566,8 +621,8 @@ pub(super) fn act(ui: &Ui, state: &Rc<RefCell<State>>, action: Action) -> bool {
                 return true;
             };
             // The list is asked for each time, so a playlist made elsewhere is in it.
+            st.send(Command::ListOwnPlaylists { check: Some(source.clone()) });
             st.pending_playlist_add = Some(source);
-            st.send(Command::ListOwnPlaylists);
             drop(st);
             say(ui, s::PLAYLIST_LOADING, None);
         }
@@ -621,6 +676,11 @@ fn nothing_selected(ui: &Ui) -> bool {
 pub(super) fn remove_listed(ui: &Ui, state: &Rc<RefCell<State>>) {
     let st = state.borrow();
     let Some(item) = listed_item(ui, &st) else { return };
+    if let Item::Folder(folder) = item {
+        drop(st);
+        later(ui, state, Later::DeleteFolder(folder));
+        return;
+    }
     match &st.top().screen {
         Screen::Collection => {
             if let Some(fav) = item.favorite() {
@@ -648,44 +708,164 @@ pub(super) fn remove_listed(ui: &Ui, state: &Rc<RefCell<State>>) {
 }
 
 /// The user's playlists arrived: if they were asked for to add to one, ask which.
-pub(super) fn own_playlists(ui: &Ui, state: &Rc<RefCell<State>>, playlists: Vec<PlaylistItem>) {
+pub(super) fn own_playlists(ui: &Ui, state: &Rc<RefCell<State>>, choices: Vec<PlaylistChoice>, tracks: Vec<TrackItem>) {
     if state.borrow().pending_playlist_add.is_some() {
-        later(ui, state, Later::ChoosePlaylist(playlists));
+        later(ui, state, Later::ChoosePlaylist { choices, tracks });
     }
 }
 
-fn choose_playlist(ui: &Ui, state: &Rc<RefCell<State>>, playlists: Vec<PlaylistItem>) {
+fn choose_playlist(ui: &Ui, state: &Rc<RefCell<State>>, choices: Vec<PlaylistChoice>, tracks: Vec<TrackItem>) {
     let Some(source) = state.borrow_mut().pending_playlist_add.take() else { return };
-    let choices: Vec<String> =
-        std::iter::once(s::PLAYLIST_NEW.to_owned()).chain(playlists.iter().map(s::playlist_choice)).collect();
-    let refs: Vec<&str> = choices.iter().map(String::as_str).collect();
-    let dialog = SingleChoiceDialog::builder(&ui.frame, s::PLAYLIST_CHOOSE, s::PLAYLIST_TITLE, &refs).build();
-    // Start on the first playlist rather than "New playlist…" when there is one.
-    if !playlists.is_empty() {
-        dialog.set_selection(1);
+    // The tracks came resolved with the playlists: they needn't be fetched again.
+    let to_add = if tracks.is_empty() { source } else { TrackSource::Tracks(tracks.clone()) };
+    let sender = state.clone();
+    let (chosen, choices) = add_to_playlist::show(&ui.frame, choices, &tracks, move |c| {
+        sender.borrow().send(Command::RemoveTracksFromPlaylist { playlist: c.playlist.clone(), found: c.found.clone() });
+    });
+    match chosen {
+        None => {}
+        Some(Chosen::New) => {
+            let Some(title) = wx_utils::prompt_text(&ui.frame, s::PLAYLIST_NEW_NAME, s::PLAYLIST_NEW_TITLE) else { return };
+            state.borrow().send(Command::CreatePlaylist { title, tracks: Some(to_add) });
+        }
+        Some(Chosen::Playlist(i)) => {
+            let Some(choice) = choices.get(i) else { return };
+            if let Some(tracks) = without_duplicates(ui, choice, &tracks, to_add) {
+                state.borrow().send(Command::AddToPlaylist { playlist: choice.playlist.clone(), tracks });
+            }
+        }
     }
+}
+
+/// What to add to the chosen playlist, asking first when some of it is there already.
+/// `None`: nothing.
+fn without_duplicates(ui: &Ui, choice: &PlaylistChoice, tracks: &[TrackItem], all: TrackSource) -> Option<TrackSource> {
+    if choice.found.is_empty() || tracks.is_empty() {
+        return Some(all);
+    }
+    let there: HashSet<u64> = choice.found.iter().map(|(_, id)| *id).collect();
+    let new: Vec<TrackItem> = tracks.iter().filter(|t| !there.contains(&t.id)).cloned().collect();
+    let p = &choice.playlist;
+    let again = |question: String| {
+        (wx_utils::ask(&ui.frame, question, s::PLAYLIST_TITLE, s::PLAYLIST_ADD_AGAIN, s::PLAYLIST_DONT_ADD) == Answer::Yes)
+            .then_some(())
+    };
+    match (tracks, new.is_empty()) {
+        ([one], _) => again(s::already_in(&one.title, p)).map(|()| all),
+        (_, true) => again(s::all_already_in(tracks.len(), p)).map(|()| all),
+        _ => {
+            let question = s::some_already_in(tracks.len() - new.len(), tracks.len(), p);
+            match wx_utils::ask(&ui.frame, question, s::PLAYLIST_TITLE, &s::add_only_new(new.len()), &s::add_all(tracks.len())) {
+                Answer::Yes => Some(TrackSource::Tracks(new)),
+                Answer::No => Some(all),
+                Answer::Cancel => None,
+            }
+        }
+    }
+}
+
+/// Opens a window of text, once the handler asking for it has returned.
+pub(super) fn show_text(ui: &Ui, state: &Rc<RefCell<State>>, title: String, text: String) {
+    later(ui, state, Later::Text { title, text });
+}
+
+fn new_folder(ui: &Ui, state: &Rc<RefCell<State>>, playlists: Vec<PlaylistItem>) {
+    if let Some(name) = wx_utils::prompt_text(&ui.frame, s::FOLDER_NEW_NAME, s::FOLDER_NEW_TITLE) {
+        state.borrow().send(Command::CreateFolder { name, playlists });
+    }
+}
+
+fn rename_folder(ui: &Ui, state: &Rc<RefCell<State>>, folder: FolderItem) {
+    let dialog = TextEntryDialog::builder(&ui.frame, s::FOLDER_RENAME_NAME, s::FOLDER_RENAME_TITLE)
+        .with_style(TextEntryDialogStyle::Default | TextEntryDialogStyle::ProcessEnter)
+        .with_default_value(&folder.name)
+        .build();
+    let name = (dialog.show_modal() == ID_OK).then(|| dialog.get_value().unwrap_or_default().trim().to_owned());
+    dialog.destroy();
+    if let Some(name) = name.filter(|n| !n.is_empty() && *n != folder.name) {
+        state.borrow().send(Command::RenameFolder { folder, name });
+    }
+}
+
+fn delete_folder(ui: &Ui, state: &Rc<RefCell<State>>, folder: FolderItem) {
+    let answer = MessageDialog::builder(&ui.frame, &s::confirm_delete_folder(&folder), s::FOLDER_DELETE_TITLE)
+        .with_style(MessageDialogStyle::YesNo | MessageDialogStyle::NoDefault | MessageDialogStyle::IconQuestion)
+        .build()
+        .show_modal();
+    if answer == ID_YES {
+        state.borrow().send(Command::DeleteFolder(folder));
+    }
+}
+
+/// Where to move a playlist: the top level unless it's there, the other folders, or a
+/// new one.
+fn move_to_folder(ui: &Ui, state: &Rc<RefCell<State>>, playlist: PlaylistItem) {
+    let st = state.borrow();
+    let current = shown_folder(&st).map(|f| f.id.clone());
+    let mut targets: Vec<Option<FolderItem>> = Vec::new();
+    if current.is_some() {
+        targets.push(None);
+    }
+    targets.extend(st.folders.iter().filter(|f| Some(&f.id) != current.as_ref()).cloned().map(Some));
+    drop(st);
+    let mut names: Vec<String> = targets.iter().map(|t| t.as_ref().map_or_else(|| s::MOVE_TOP.to_owned(), |f| f.name.clone())).collect();
+    names.push(s::MOVE_NEW.to_owned());
+    let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+    let dialog = SingleChoiceDialog::builder(&ui.frame, &s::move_prompt(&playlist), s::MOVE_TITLE, &refs).build();
     if dialog.show_modal() != ID_OK {
         return;
     }
-    let chosen = dialog.get_selection();
-    match usize::try_from(chosen) {
-        Ok(0) => {
-            let name = TextEntryDialog::builder(&ui.frame, s::PLAYLIST_NEW_NAME, s::PLAYLIST_NEW_TITLE).build();
-            if name.show_modal() != ID_OK {
-                return;
-            }
-            let title = name.get_value().unwrap_or_default().trim().to_owned();
-            if !title.is_empty() {
-                state.borrow().send(Command::CreatePlaylist { title, tracks: Some(source) });
-            }
-        }
-        Ok(i) => {
-            if let Some(p) = playlists.get(i - 1) {
-                state.borrow().send(Command::AddToPlaylist { playlist: p.clone(), tracks: source });
-            }
-        }
-        Err(_) => {}
+    let Ok(i) = usize::try_from(dialog.get_selection()) else { return };
+    match targets.get(i) {
+        Some(to) => state.borrow().send(Command::MoveToFolder { playlists: vec![playlist], to: to.clone() }),
+        None => new_folder(ui, state, vec![playlist]),
     }
+}
+
+/// A folder was made, renamed, deleted or filled: the playlists are read again, and a
+/// folder shown loses what moved out of it.
+pub(super) fn folders_changed(ui: &Ui, state: &Rc<RefCell<State>>, change: FolderChange) {
+    let mut st = state.borrow_mut();
+    let mut select = None;
+    match &change {
+        FolderChange::Created { folder, .. } => {
+            st.folders.push(folder.clone());
+            select = Some(folder.id.clone());
+        }
+        FolderChange::Renamed { folder, name } => {
+            if let Some(f) = st.folders.iter_mut().find(|f| f.id == folder.id) {
+                f.name.clone_from(name);
+            }
+        }
+        FolderChange::Deleted { folder, .. } => st.folders.retain(|f| f.id != folder.id),
+        FolderChange::Moved { playlists, to } => {
+            if let Some(Place { screen: Screen::Section { entries, folder: Some(shown), .. }, .. }) = st.stack.last_mut()
+                && to.as_ref().is_none_or(|t| t.id != shown.id)
+            {
+                entries.retain(|e| !matches!(e, Entry::Playlist(p) if playlists.iter().any(|m| m.uuid == p.uuid)));
+                fill_list(ui, &mut st);
+            }
+        }
+    }
+    let kind = CollectionKind::Playlists;
+    if shows_collection(&st, kind) {
+        // What's shown stays until the new list is in, and the selection with it.
+        if let Some(row) = ui.results.get_selection() {
+            st.stack[0].selection = row;
+        }
+        st.collection_loading.remove(&kind);
+        let listed = st.collection.remove(&kind);
+        if load_collection(&mut st, kind) {
+            st.quiet_playlists = Some(select);
+        }
+        if let Some(listed) = listed {
+            st.collection.insert(kind, listed);
+        }
+    } else {
+        st.collection.remove(&kind);
+    }
+    drop(st);
+    say(ui, &s::folder_changed(&change), Some(Priority::Medium));
 }
 
 /// The collection changed: the known favorites follow, and so does its list. A removed
@@ -736,6 +916,16 @@ pub(super) fn collection_opened(ui: &Ui, state: &Rc<RefCell<State>>, kind: Colle
         }
     };
     st.favorites.extend(known);
+    let mut quiet = None;
+    if let Listing::Playlists { folders, .. } = &listing {
+        st.folders.clone_from(folders);
+        quiet = st.quiet_playlists.take();
+        if let Some(Some(id)) = &quiet
+            && let Some(row) = folders.iter().position(|f| f.id == *id)
+        {
+            st.stack[0].selection = row as u32;
+        }
+    }
     let summary = match &listing {
         Listing::Playlists { folders, playlists } => s::playlists_opened(folders.len(), playlists.len()),
         _ => s::collection_opened(kind, listing.len()),
@@ -746,25 +936,43 @@ pub(super) fn collection_opened(ui: &Ui, state: &Rc<RefCell<State>>, kind: Colle
     }
     fill_list(ui, &mut st);
     drop(st);
-    say(ui, &summary, Some(Priority::Low));
+    if quiet.is_none() {
+        say(ui, &summary, Some(Priority::Low));
+    }
 }
 
 /// A track left one of the user's playlists: the playlist, if shown, loses the row.
-pub(super) fn removed_from_playlist(ui: &Ui, state: &Rc<RefCell<State>>, playlist: &PlaylistItem, index: usize) {
+pub(super) fn removed_from_playlist(
+    ui: &Ui,
+    state: &Rc<RefCell<State>>,
+    playlist: &PlaylistItem,
+    removed: &[usize],
+    priority: Option<Priority>,
+) {
     let mut st = state.borrow_mut();
     if let Some(Place { screen: Screen::Container { container: Container::Playlist(p), tracks, positions }, .. }) =
         st.stack.last_mut()
         && p.uuid == playlist.uuid
-        && let Some(row) = positions.iter().position(|at| *at == index)
     {
-        tracks.remove(row);
-        positions.remove(row);
-        for at in positions.iter_mut().filter(|at| **at > index) {
-            *at -= 1;
+        let mut changed = false;
+        // Highest first, as they were taken out.
+        let mut removed = removed.to_vec();
+        removed.sort_unstable_by(|a, b| b.cmp(a));
+        for index in removed {
+            if let Some(row) = positions.iter().position(|at| *at == index) {
+                tracks.remove(row);
+                positions.remove(row);
+                changed = true;
+            }
+            for at in positions.iter_mut().filter(|at| **at > index) {
+                *at -= 1;
+            }
         }
-        fill_list(ui, &mut st);
+        if changed {
+            fill_list(ui, &mut st);
+        }
     }
     drop(st);
     playlists_changed(state);
-    say(ui, &s::removed_from_playlist(playlist), Some(Priority::Medium));
+    say(ui, &s::removed_from_playlist(playlist), priority);
 }
