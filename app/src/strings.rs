@@ -5,49 +5,75 @@
 
 use tidality_core::{
     AlbumItem, ArtistItem, AudioFormat, Container, Failure, LoginKind, NowPlaying, PlayFailure,
-    PlaylistItem, Quality, SearchResults, TrackItem,
+    PlaylistItem, Quality, Repeat, SearchResults, TrackItem,
 };
 
 pub const APP_NAME: &str = "Tidality";
 
-// Menus. A tab separates the shortcut, which wx turns into an accelerator.
+// Menus. Shortcuts come from the keymap (`keymap.rs`), which adds them after a tab.
 pub const MENU_APP: &str = "&Tidality";
+pub const MENU_SHORTCUTS: &str = "&Keyboard shortcuts\u{2026}";
+pub const MENU_SHORTCUTS_HELP: &str = "Change the keys for Tidality's commands, here and system-wide";
 pub const MENU_LOG_OUT: &str = "Log &out";
 pub const MENU_LOG_OUT_HELP: &str = "Forget this TIDAL login and log in again";
 pub const MENU_EXIT: &str = "E&xit\tCtrl+Q";
 pub const MENU_EXIT_HELP: &str = "Stop playback and close Tidality";
-
 pub const MENU_PLAYBACK: &str = "&Playback";
-pub const MENU_PAUSE: &str = "&Pause or resume\tCtrl+P";
-pub const MENU_PAUSE_HELP: &str = "Pause the track, or carry on playing it";
-pub const MENU_STOP: &str = "&Stop\tCtrl+Shift+S";
-pub const MENU_STOP_HELP: &str = "Stop the track";
-pub const MENU_VOLUME_UP: &str = "Volume &up\tCtrl+Up";
-pub const MENU_VOLUME_UP_HELP: &str = "Make playback louder";
-pub const MENU_VOLUME_DOWN: &str = "Volume &down\tCtrl+Down";
-pub const MENU_VOLUME_DOWN_HELP: &str = "Make playback quieter";
-pub const MENU_POSITION: &str = "Say &time\tCtrl+T";
-pub const MENU_POSITION_HELP: &str = "Say how far into the track playback is";
 pub const MENU_QUALITY: &str = "&Quality";
 pub const MENU_QUALITY_HELP: &str = "The tier to ask TIDAL for first";
-
+pub const MENU_QUEUE: &str = "&Queue";
+pub const MENU_CLEAR_QUEUE: &str = "&Clear the queue";
+pub const MENU_CLEAR_QUEUE_HELP: &str = "Remove every track from the queue but the one playing";
 pub const MENU_VIEW: &str = "&View";
-pub const MENU_TRACKS: &str = "&Tracks\tCtrl+1";
-pub const MENU_ALBUMS: &str = "&Albums\tCtrl+2";
-pub const MENU_ARTISTS: &str = "A&rtists\tCtrl+3";
-pub const MENU_PLAYLISTS: &str = "&Playlists\tCtrl+4";
 pub const MENU_KIND_HELP: &str = "Show this kind of search result";
-pub const MENU_BACK: &str = "&Back\tAlt+Left";
-pub const MENU_BACK_HELP: &str = "Go back to the previous list";
-pub const MENU_SEARCH: &str = "&Search\tCtrl+F";
-pub const MENU_SEARCH_HELP: &str = "Go to the search field";
+
+/// The Repeat item's text, which says the current setting.
+pub fn repeat_menu_label(r: Repeat) -> &'static str {
+    match r {
+        Repeat::Off => "&Repeat: off",
+        Repeat::All => "&Repeat: all",
+        Repeat::One => "&Repeat: this track",
+    }
+}
+
+pub fn repeat_set(r: Repeat) -> &'static str {
+    match r {
+        Repeat::Off => "Repeat off.",
+        Repeat::All => "Repeat all.",
+        Repeat::One => "Repeat this track.",
+    }
+}
+
+pub fn shuffle_set(on: bool) -> &'static str {
+    if on { "Shuffle on." } else { "Shuffle off." }
+}
+
+// Keyboard shortcuts.
+pub const SHORTCUT_TABS: [&str; 2] = ["In Tidality", "Everywhere"];
+pub const SHORTCUTS_SAVED: &str = "Shortcuts saved.";
+
+pub fn shortcuts_not_saved(e: &str) -> String {
+    format!("The shortcuts couldn't be saved: {e}")
+}
+
+pub fn hotkeys_taken(chords: &[String]) -> String {
+    format!(
+        "These system-wide shortcuts don't work, probably because another program uses them: {}. \
+Change them under Tidality, Keyboard shortcuts.",
+        chords.join(", ")
+    )
+}
+
+pub fn shortcuts_unreadable(e: &str) -> String {
+    format!("The saved shortcuts couldn't be read, so the defaults are used: {e}")
+}
 
 pub fn quality_menu_label(q: Quality) -> &'static str {
     match q {
         Quality::HiResLossless => "&Hi-Res (up to 24-bit / 192 kHz FLAC)",
         Quality::Lossless => "&Lossless (16-bit / 44.1 kHz FLAC)",
         Quality::High => "Hi&gh (320 kbit/s AAC)",
-        Quality::Low => "Lo&w (96 kbit/s AAC)",
+        Quality::Low => "Lo&w (96 kbit/s HE-AAC, can't be played yet)",
     }
 }
 
@@ -142,6 +168,9 @@ pub const SEARCH_LABEL: &str = "&Search:";
 pub const KIND_LABEL: &str = "S&how:";
 pub const KINDS: [&str; 4] = ["Tracks", "Albums", "Artists", "Playlists"];
 pub const RESULTS_LABEL: &str = "&Results:";
+pub const QUEUE_LABEL: &str = "&Queue:";
+pub const QUEUE_NAME: &str = "Queue";
+pub const QUEUE_EMPTY: &str = "The queue is empty. Press Enter on a track to play it, or Shift+Enter to add it.";
 pub const NOW_PLAYING_LABEL: &str = "&Now playing:";
 pub const NOTHING_PLAYING: &str = "Nothing is playing.";
 pub const READY: &str = "Ready.";
@@ -271,6 +300,40 @@ pub fn playlist_row(p: &PlaylistItem) -> String {
     }
 }
 
+/// A queue row; the one playing says so first.
+/// How the queue's current track stands, for the start of its row.
+#[derive(Clone, Copy)]
+pub enum RowState {
+    Playing,
+    Paused,
+    /// Stopped, or not started: Play starts here.
+    Stopped,
+}
+
+pub fn queue_row(t: &TrackItem, current: Option<RowState>) -> String {
+    let row = format!("{} \u{2013} {}", track_by(t), duration(t.duration_secs));
+    match current {
+        Some(RowState::Playing) => format!("Playing: {row}"),
+        Some(RowState::Paused) => format!("Paused: {row}"),
+        Some(RowState::Stopped) => format!("Stopped: {row}"),
+        None => row,
+    }
+}
+
+pub fn added(count: usize, next: bool) -> String {
+    match (count, next) {
+        (1, false) => "Added to the queue.".to_owned(),
+        (1, true) => "Plays next.".to_owned(),
+        (n, false) => format!("{n} tracks added to the queue."),
+        (n, true) => format!("{n} tracks play next."),
+    }
+}
+
+pub const SELECT_A_RESULT: &str = "Select a result first.";
+pub const END_OF_QUEUE: &str = "End of the queue.";
+pub const START_OF_QUEUE: &str = "Start of the queue.";
+pub const QUEUE_CLEARED: &str = "Queue cleared.";
+
 // Playback.
 pub fn loading(t: &TrackItem) -> String {
     format!("Loading {}\u{2026}", t.title)
@@ -361,7 +424,7 @@ pub const STOPPED: &str = "Stopped.";
 pub const NOTHING_PLAYING_SPOKEN: &str = "Nothing is playing.";
 
 pub fn finished(t: &TrackItem) -> String {
-    format!("Finished {}.", t.title)
+    format!("Finished {}. That was the end of the queue.", t.title)
 }
 
 pub fn volume(v: f32) -> String {
@@ -377,6 +440,10 @@ pub fn position(secs: f64, total: Option<f64>) -> String {
 }
 
 pub fn quality_set(q: Quality) -> String {
+    if q == Quality::Low {
+        // Symphonia decodes AAC-LC only; TIDAL's Low tier is HE-AAC.
+        return format!("Quality {}. Tidality can't play this format yet, so tracks won't play until you choose a higher one.", quality_name(q));
+    }
     format!("Quality {}. It applies from the next track.", quality_name(q))
 }
 

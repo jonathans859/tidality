@@ -2,7 +2,7 @@
 
 A lightweight, screen-reader-accessible TIDAL desktop client for Windows and macOS, written in Rust.
 
-Status: **Phase 1 (UI skeleton)**. The app logs in, searches tracks, albums, artists and playlists, opens albums, playlists and an artist's top tracks, and plays a track at up to Hi-Res. Queue, global shortcuts and your collection come in later phases.
+Status: **Phase 2 (player)**. The app logs in, searches tracks, albums, artists and playlists, opens albums, playlists and an artist's top tracks, and plays them through a queue at up to Hi-Res, gaplessly where the format allows. Shortcuts can be changed, a few work from any program, and media keys work. Your collection comes in a later phase.
 
 ## Layout
 
@@ -10,7 +10,7 @@ Status: **Phase 1 (UI skeleton)**. The app logs in, searches tracks, albums, art
 | --- | --- | --- |
 | `tidality` | `app/` | The app: one wxDragon window (native controls only), every UI string in `app/src/strings.rs` |
 | `tidality-core` | `core/` | TIDAL API through `tidlers` (credentials, login by device code and PKCE, session refresh, search, albums, playlists, playback info) and the engine that runs it and playback on its own threads |
-| `tidality-player` | `player/` | Manifest parsing (JSON and DASH MPD), the DASH fMP4-to-FLAC remux, HTTP streaming, decoding with Symphonia, output with cpal |
+| `tidality-player` | `player/` | Manifest parsing (JSON and DASH MPD), the DASH fMP4 remux (FLAC and AAC), HTTP streaming, decoding with Symphonia, gapless output with cpal, the queue |
 | `tidality-spike` | `spike/` | Phase 0 command-line tool, kept for measuring. It goes away later. |
 
 `vendor/tidlers` is tidlers 0.6.0 with one change: its reqwest dependency has `default-features = false`, so TLS goes through `ring` and not the bigger aws-lc-rs. It's wired in through `[patch.crates-io]` and goes away once upstream offers that choice.
@@ -50,22 +50,42 @@ The app is `target/release/tidality` (`.exe` on Windows). Not yet built or tried
 - **Log in with a browser** (for Hi-Res): copy the address or press *Open in browser*, log in, and paste the address the browser ends on (a "not found" page) into the field, within a few minutes. Enter or *Finish login* completes it.
 - **Log in with a device code**: open the address, approve the code it reads out, and Tidality carries on by itself. TIDAL gives this login at most 16-bit / 44.1 kHz.
 
-**Keys.**
+**Keys.** These are the defaults; *Tidality, Keyboard shortcuts…* changes them.
 
 | Key | Does |
 | --- | --- |
 | Enter in the search field | Search tracks, albums, artists and playlists at once |
 | Down arrow in the search field | Go to the results |
 | Ctrl+1 to Ctrl+4 | Show tracks, albums, artists or playlists |
-| Enter on a result | Play a track, or open an album, playlist or artist (top tracks) |
+| Enter on a result | Play the list from this track on, or open an album, playlist or artist (top tracks) |
+| Shift+Enter on a result | Add it to the end of the queue (a whole album or playlist too) |
+| Ctrl+Enter on a result | Play it next |
 | Backspace or Alt+Left | Back to the previous list |
 | Ctrl+F | Go to the search field |
-| Ctrl+P | Pause or resume |
+| Ctrl+U | Go to the queue, on the current track |
+| Enter, Delete, Space in the queue | Play that track, take it out, pause or resume |
+| Ctrl+P | Pause or resume (with nothing playing, start the queue) |
 | Ctrl+Shift+S | Stop |
+| Ctrl+Right, Ctrl+Left | Next track, previous track (or the start of this one after 3 seconds) |
+| Shift+Right, Shift+Left | 5 seconds forward, back |
+| Alt+Shift+Right, Alt+Shift+Left | 30 seconds forward, back |
 | Ctrl+Up, Ctrl+Down | Volume |
 | Ctrl+T | Say the time into the track |
+| Ctrl+S | Shuffle on or off |
+| Ctrl+R | Repeat: off, the whole queue, this track |
 
-The *Now playing* field (Tab to it) has the track, album, the format as it arrives ("24-bit / 96 kHz FLAC") and where the sound goes. Track changes, results and errors are spoken; nothing is spoken while a track just plays. *Playback, Quality* picks the tier asked for first (Hi-Res by default); lower ones are tried when a tier can't be played.
+In the search field, the keys it edits with (Ctrl+Left, Shift+Right, Home…) stay with the field. Ctrl+Shift+arrows are left alone everywhere, for selecting by word.
+
+**Two kinds of shortcut.** The keyboard shortcut dialog has a tab for each:
+
+- *In Tidality*: menu shortcuts, which work while a Tidality window is in front. Every command is in the menus with its shortcut beside it.
+- *Everywhere*: system-wide shortcuts for playback, which work from any program. They need Ctrl, Alt or Win. The defaults are Ctrl+Alt+Shift+Space (pause or resume), Ctrl+Alt+Shift+Right and Left (next, previous) and Ctrl+Alt+Shift+Up and Down (volume); stop and seeking have none until you set them. A shortcut another program already holds is reported at start. Windows only for now.
+
+Changes are saved to `shortcuts.json` beside the settings, as differences from the defaults. Media keys (play/pause, next, previous, stop) work too, and Windows' media flyout shows the track.
+
+**The queue** sits between the results and *Now playing*. Its current track starts with "Playing:", "Paused:" or "Stopped:". Rows change without being read out again; track changes are spoken. When the next track has the same sample rate and channels, it is lined up 20 seconds before the end and follows without a gap; otherwise there is a short break while the output reopens. The queue isn't kept when Tidality closes yet. *Queue, Clear the queue* empties it, except for a track that is playing.
+
+The *Now playing* field (Tab to it) has the track, album, the format as it arrives ("24-bit / 96 kHz FLAC") and where the sound goes. Track changes, results and errors are spoken; nothing is spoken while a track just plays. *Playback, Quality* picks the tier asked for first (Hi-Res by default); lower ones are tried when a tier can't be played. *Low* is HE-AAC, which Tidality can't decode yet, so nothing plays at that setting.
 
 ## Using the spike
 

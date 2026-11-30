@@ -14,3 +14,14 @@ live-region = "0.3.3"
 logkeeper = "0.1"
 homeport.workspace = true
 tracing.workspace = true
+# The queue: rows change without the screen reader reading them out again.
+quiet-list = "0.1.2"
+# Shortcuts as data: parsed, saved, matched, shown in menus.
+key-chord = "0.2.2"
+# The shortcut editor and system-wide hotkeys.
+wx-utils = { version = "0.5.3", default-features = false, features = ["shortcuts", "global-hotkeys"] }
+# Media keys and the system's media controls (SMTC on Windows, Now Playing on macOS).
+# No default features: they are Linux's D-Bus backend.
+souvlaki = { version = "0.9.3", default-features = false }
+serde.workspace = true
+serde_json.workspace = true

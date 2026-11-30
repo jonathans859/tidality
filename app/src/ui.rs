@@ -2,41 +2,71 @@
 //!
 //! One frame whose panel shows one view at a time: the login, or search and playback.
 //! Views are swapped by showing and hiding their controls, so hidden ones drop out of the
-//! tab order and the accessibility tree. Everything here runs on the GUI thread; the engine
-//! answers through a channel that a timer drains.
+//! tab order and the accessibility tree. Everything here runs on the GUI thread; the engine,
+//! the system-wide hotkeys and the media keys answer through one channel that a timer
+//! drains.
 
 use std::cell::{Cell, RefCell};
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::sync::mpsc::{self, Receiver};
+use std::sync::mpsc::{self, Receiver, Sender};
 
 use live_region::Priority;
+use quiet_list::{QuietList, Select};
+use souvlaki::{MediaControlEvent, SeekDirection};
 use tidality_core::{
-    Command, Container, Engine, Event as CoreEvent, Failure, NowPlaying, Quality, SearchResults, TrackItem,
+    Command, Container, Engine, Event as CoreEvent, EventSink, Failure, NowPlaying, Quality, QueueView, Repeat,
+    SearchResults, TrackItem,
 };
+use wx_utils::global_hotkeys::GlobalHotkeys;
 use wxdragon::prelude::*;
 
+use crate::keymap::{Action, Keymap};
+use crate::media::Media;
 use crate::strings as s;
 
 const ID_LOG_OUT: i32 = ID_HIGHEST + 1;
 const ID_EXIT: i32 = ID_HIGHEST + 2;
-const ID_PAUSE: i32 = ID_HIGHEST + 3;
-const ID_STOP: i32 = ID_HIGHEST + 4;
-const ID_VOLUME_UP: i32 = ID_HIGHEST + 5;
-const ID_VOLUME_DOWN: i32 = ID_HIGHEST + 6;
-const ID_POSITION: i32 = ID_HIGHEST + 7;
-const ID_BACK: i32 = ID_HIGHEST + 8;
-const ID_SEARCH: i32 = ID_HIGHEST + 9;
-/// Four ids from here: Tracks, Albums, Artists, Playlists.
-const ID_KIND: i32 = ID_HIGHEST + 20;
+const ID_SHORTCUTS: i32 = ID_HIGHEST + 3;
+const ID_CLEAR_QUEUE: i32 = ID_HIGHEST + 4;
 /// Four ids from here, in `Quality::ALL_BEST_FIRST` order.
 const ID_QUALITY: i32 = ID_HIGHEST + 30;
+/// One id per action from here, in `Action::ALL` order.
+const ID_ACTION: i32 = ID_HIGHEST + 100;
 
 const VOLUME_STEP: f32 = 0.05;
+const SEEK_SHORT: f64 = 5.0;
+const SEEK_LONG: f64 = 30.0;
 const PAD: i32 = 6;
-/// How often the engine's events are picked up.
+/// How often the channel is drained.
 const POLL_MS: i32 = 50;
+/// The queue list's row for "empty"; entry ids start at 1.
+const NO_ENTRY: u64 = 0;
+
+fn action_id(action: Action) -> i32 {
+    ID_ACTION + Action::ALL.iter().position(|a| *a == action).unwrap_or(0) as i32
+}
+
+fn action_of(id: i32) -> Option<Action> {
+    usize::try_from(id - ID_ACTION).ok().and_then(|i| Action::ALL.get(i).copied())
+}
+
+/// Everything the GUI thread is told, from wherever.
+enum Incoming {
+    Core(Box<CoreEvent>),
+    Hotkey(Action),
+    Media(MediaControlEvent),
+}
+
+struct Forward(Sender<Incoming>);
+
+impl EventSink for Forward {
+    fn send(&self, event: CoreEvent) {
+        let _ = self.0.send(Incoming::Core(Box::new(event)));
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Kind {
@@ -51,6 +81,15 @@ impl Kind {
 
     fn index(self) -> usize {
         self as usize
+    }
+
+    fn action(self) -> Action {
+        match self {
+            Kind::Tracks => Action::ShowTracks,
+            Kind::Albums => Action::ShowAlbums,
+            Kind::Artists => Action::ShowArtists,
+            Kind::Playlists => Action::ShowPlaylists,
+        }
     }
 }
 
@@ -88,7 +127,8 @@ struct Place {
     selection: u32,
 }
 
-/// Every widget. All are `Copy`, so this is too.
+/// Every widget. All are handles, so this is `Copy`; the queue list lives as long as
+/// the app, so it's leaked to be one too.
 #[derive(Clone, Copy)]
 struct Ui {
     frame: Frame,
@@ -114,12 +154,19 @@ struct Ui {
     kind: Choice,
     results_label: StaticText,
     results: ListBox,
+    queue_label: StaticText,
+    queue: &'static QuietList<u64>,
     now_label: StaticText,
     now: TextCtrl,
 }
 
 struct State {
     engine: Option<Engine>,
+    config_dir: PathBuf,
+    incoming: Sender<Incoming>,
+    keymap: Keymap,
+    hotkeys: Option<GlobalHotkeys>,
+    media: Option<Media>,
     view: View,
     login: Login,
     results: Option<SearchResults>,
@@ -132,6 +179,7 @@ struct State {
     search_request: Option<u64>,
     open_request: Option<u64>,
     now: Option<NowPlaying>,
+    queue: QueueView,
     /// A play request is on its way.
     loading: bool,
     paused: bool,
@@ -163,13 +211,14 @@ pub fn run(config_dir: PathBuf) {
 }
 
 fn build(config_dir: PathBuf) {
-    let frame = Frame::builder().with_title(s::APP_NAME).with_size(Size::new(720, 540)).build();
-    frame.set_menu_bar(menu_bar());
+    let (keymap, keymap_problem) = Keymap::load(&config_dir);
+    let frame = Frame::builder().with_title(s::APP_NAME).with_size(Size::new(720, 600)).build();
+    frame.set_menu_bar(menu_bar(&keymap));
     frame.create_status_bar(1, 0, -1, "status");
     let ui = build_controls(frame);
 
-    let (tx, rx) = mpsc::channel::<CoreEvent>();
-    let engine = match Engine::start(config_dir, Arc::new(tx)) {
+    let (tx, rx) = mpsc::channel::<Incoming>();
+    let engine = match Engine::start(config_dir.clone(), Arc::new(Forward(tx.clone()))) {
         Ok(e) => Some(e),
         Err(e) => {
             frame.show(true);
@@ -178,8 +227,25 @@ fn build(config_dir: PathBuf) {
             return;
         }
     };
+    let media = {
+        let tx = tx.clone();
+        match Media::attach(frame.get_handle(), move |e| {
+            let _ = tx.send(Incoming::Media(e));
+        }) {
+            Ok(m) => Some(m),
+            Err(e) => {
+                tracing::warn!("media controls: {e}");
+                None
+            }
+        }
+    };
     let state = Rc::new(RefCell::new(State {
         engine,
+        config_dir,
+        incoming: tx,
+        keymap,
+        hotkeys: None,
+        media,
         view: View::Starting,
         login: Login::Idle,
         results: None,
@@ -190,6 +256,7 @@ fn build(config_dir: PathBuf) {
         search_request: None,
         open_request: None,
         now: None,
+        queue: QueueView { rows: Vec::new(), current: None, shuffle: false, repeat: Repeat::Off },
         loading: false,
         paused: false,
         volume: 0.5,
@@ -204,8 +271,12 @@ fn build(config_dir: PathBuf) {
         ui.frame.on_close(move |event| {
             // A leaked timer firing during teardown would touch destroyed widgets.
             timer.stop();
+            let mut st = state.borrow_mut();
+            st.hotkeys = None;
+            st.media = None;
             // Dropping the engine stops playback and waits for its threads.
-            let engine = state.borrow_mut().engine.take();
+            let engine = st.engine.take();
+            drop(st);
             drop(engine);
             if let WindowEventData::General(event) = event {
                 event.skip(true);
@@ -214,45 +285,90 @@ fn build(config_dir: PathBuf) {
     }
 
     apply_view(&ui, &state.borrow());
+    fill_queue(&ui, &state.borrow(), &HashSet::new());
+    let taken = register_hotkeys(&mut state.borrow_mut());
     say(&ui, s::READY, None);
     frame.centre();
     frame.show(true);
+    if let Some(problem) = keymap_problem {
+        say(&ui, &s::shortcuts_unreadable(&problem), Some(Priority::High));
+    }
+    if !taken.is_empty() {
+        say(&ui, &s::hotkeys_taken(&taken), Some(Priority::High));
+    }
 }
 
-fn menu_bar() -> MenuBar {
+/// The text of an action's menu item, shortcut included.
+fn action_label(keymap: &Keymap, action: Action, repeat: Repeat) -> String {
+    let base = if action == Action::Repeat { s::repeat_menu_label(repeat) } else { action.menu_label() };
+    wx_utils::menu_label(base, &keymap.menu_shortcut(action))
+}
+
+fn menu_bar(keymap: &Keymap) -> MenuBar {
+    // Items go into menus after they're built: `MenuBuilder` isn't exported by name.
+    let add = |menu: &Menu, a: Action, kind: ItemKind| {
+        menu.append(action_id(a), &action_label(keymap, a, Repeat::Off), a.help(), kind);
+    };
     let app = Menu::builder()
+        .append_item(ID_SHORTCUTS, s::MENU_SHORTCUTS, s::MENU_SHORTCUTS_HELP)
+        .append_separator()
         .append_item(ID_LOG_OUT, s::MENU_LOG_OUT, s::MENU_LOG_OUT_HELP)
         .append_separator()
         .append_item(ID_EXIT, s::MENU_EXIT, s::MENU_EXIT_HELP)
         .build();
-    let playback = Menu::builder()
-        .append_item(ID_PAUSE, s::MENU_PAUSE, s::MENU_PAUSE_HELP)
-        .append_item(ID_STOP, s::MENU_STOP, s::MENU_STOP_HELP)
-        .append_separator()
-        .append_item(ID_VOLUME_UP, s::MENU_VOLUME_UP, s::MENU_VOLUME_UP_HELP)
-        .append_item(ID_VOLUME_DOWN, s::MENU_VOLUME_DOWN, s::MENU_VOLUME_DOWN_HELP)
-        .append_item(ID_POSITION, s::MENU_POSITION, s::MENU_POSITION_HELP)
-        .append_separator()
-        .build();
+
+    let playback = Menu::builder().build();
+    for group in [
+        &[Action::PlayPause, Action::Stop][..],
+        &[Action::Next, Action::Previous],
+        &[Action::Forward, Action::Back, Action::ForwardLong, Action::BackLong],
+        &[Action::VolumeUp, Action::VolumeDown, Action::SayTime],
+    ] {
+        for a in group {
+            add(&playback, *a, ItemKind::Normal);
+        }
+        playback.append_separator();
+    }
+    add(&playback, Action::Shuffle, ItemKind::Check);
+    add(&playback, Action::Repeat, ItemKind::Normal);
+    playback.append_separator();
     let mut quality = Menu::builder();
     for (i, q) in Quality::ALL_BEST_FIRST.into_iter().enumerate() {
         quality = quality.append_radio_item(ID_QUALITY + i as i32, s::quality_menu_label(q), s::MENU_QUALITY_HELP);
     }
     playback.append_submenu(quality.build(), s::MENU_QUALITY, s::MENU_QUALITY_HELP);
-    let view = Menu::builder()
-        .append_radio_item(ID_KIND, s::MENU_TRACKS, s::MENU_KIND_HELP)
-        .append_radio_item(ID_KIND + 1, s::MENU_ALBUMS, s::MENU_KIND_HELP)
-        .append_radio_item(ID_KIND + 2, s::MENU_ARTISTS, s::MENU_KIND_HELP)
-        .append_radio_item(ID_KIND + 3, s::MENU_PLAYLISTS, s::MENU_KIND_HELP)
-        .append_separator()
-        .append_item(ID_BACK, s::MENU_BACK, s::MENU_BACK_HELP)
-        .append_item(ID_SEARCH, s::MENU_SEARCH, s::MENU_SEARCH_HELP)
-        .build();
+
+    let queue = Menu::builder().build();
+    add(&queue, Action::AddToQueue, ItemKind::Normal);
+    add(&queue, Action::PlayNext, ItemKind::Normal);
+    queue.append_separator();
+    add(&queue, Action::GoToQueue, ItemKind::Normal);
+    queue.append(ID_CLEAR_QUEUE, s::MENU_CLEAR_QUEUE, s::MENU_CLEAR_QUEUE_HELP, ItemKind::Normal);
+
+    let view = Menu::builder().build();
+    for kind in Kind::ALL {
+        add(&view, kind.action(), ItemKind::Radio);
+    }
+    view.append_separator();
+    add(&view, Action::GoBack, ItemKind::Normal);
+    add(&view, Action::GoToSearch, ItemKind::Normal);
+
     MenuBar::builder()
         .append(app, s::MENU_APP)
         .append(playback, s::MENU_PLAYBACK)
+        .append(queue, s::MENU_QUEUE)
         .append(view, s::MENU_VIEW)
         .build()
+}
+
+/// Puts the keymap's shortcuts (and the Repeat setting) into the menu items.
+fn relabel_menus(ui: &Ui, st: &State) {
+    let Some(bar) = ui.frame.get_menu_bar() else { return };
+    for a in Action::ALL {
+        let base = if a == Action::Repeat { s::repeat_menu_label(st.queue.repeat) } else { a.menu_label() };
+        wx_utils::set_menu_item_label(&bar, action_id(a), base, &st.keymap.menu_shortcut(a));
+    }
+    bar.check_item(action_id(Action::Shuffle), st.queue.shuffle);
 }
 
 /// Builds every control. Each label comes right before its control, so screen readers
@@ -300,6 +416,10 @@ fn build_controls(frame: Frame) -> Ui {
     let results_label = label(s::RESULTS_LABEL);
     let results = ListBox::builder(&panel).build();
     sizer.add(&results, 1, SizerFlag::All | SizerFlag::Expand, PAD);
+    let queue_label = label(s::QUEUE_LABEL);
+    let queue: &'static QuietList<u64> = Box::leak(Box::new(QuietList::new(&panel, s::QUEUE_NAME)));
+    queue.set_min_size(Size::new(-1, 120));
+    sizer.add(queue, 1, SizerFlag::All | SizerFlag::Expand, PAD);
     let now_label = label(s::NOW_PLAYING_LABEL);
     // Multi-line, so Tab reaches it although it's read-only; no wrapping, so each fact
     // stays on one line for the arrow keys.
@@ -341,6 +461,8 @@ fn build_controls(frame: Frame) -> Ui {
         kind,
         results_label,
         results,
+        queue_label,
+        queue,
         now_label,
         now,
     }
@@ -354,7 +476,7 @@ fn apply_view(ui: &Ui, st: &State) {
     let idle = login && st.login == Login::Idle;
     let link = login && matches!(st.login, Login::Browser | Login::Finishing | Login::Device);
     let paste = login && matches!(st.login, Login::Browser | Login::Finishing);
-    let pairs: [(&dyn WxWidget, bool); 21] = [
+    let pairs: [(&dyn WxWidget, bool); 23] = [
         (&ui.intro, idle),
         (&ui.login_browser, idle),
         (&ui.login_device, idle),
@@ -373,6 +495,8 @@ fn apply_view(ui: &Ui, st: &State) {
         (&ui.kind, main),
         (&ui.results_label, main),
         (&ui.results, main),
+        (&ui.queue_label, main),
+        (ui.queue, main),
         (&ui.now_label, main),
         (&ui.now, main),
         (&ui.status, true),
@@ -389,11 +513,11 @@ fn apply_view(ui: &Ui, st: &State) {
     }
     ui.finish.enable(st.login != Login::Finishing);
     if let Some(bar) = ui.frame.get_menu_bar() {
-        for id in [ID_PAUSE, ID_STOP, ID_VOLUME_UP, ID_VOLUME_DOWN, ID_POSITION, ID_BACK, ID_SEARCH, ID_LOG_OUT] {
-            bar.enable_item(id, main);
+        for a in Action::ALL {
+            bar.enable_item(action_id(a), main);
         }
-        for i in 0..4 {
-            bar.enable_item(ID_KIND + i, main);
+        for id in [ID_LOG_OUT, ID_CLEAR_QUEUE] {
+            bar.enable_item(id, main);
         }
     }
     ui.panel.layout();
@@ -419,35 +543,75 @@ fn message(parent: &dyn WxWidget, text: &str) {
         .show_modal();
 }
 
+/// Registers the keymap's system-wide shortcuts, replacing any registered before.
+/// Returns the ones that couldn't be, as the user reads them.
+fn register_hotkeys(st: &mut State) -> Vec<String> {
+    st.hotkeys = None;
+    if !cfg!(windows) {
+        // wx-utils has no implementation elsewhere yet.
+        return Vec::new();
+    }
+    let bindings = st.keymap.global_bindings();
+    if bindings.is_empty() {
+        return Vec::new();
+    }
+    let tx = st.incoming.clone();
+    let (hotkeys, failed) = GlobalHotkeys::register(bindings, move |action| {
+        let _ = tx.send(Incoming::Hotkey(action));
+    });
+    st.hotkeys = hotkeys;
+    for chord in &failed {
+        tracing::warn!("system-wide shortcut {} couldn't be registered", chord.to_shortcut_string());
+    }
+    failed.iter().map(key_chord::KeyChord::to_display_string).collect()
+}
+
+fn edit_shortcuts(ui: &Ui, state: &Rc<RefCell<State>>) {
+    let current = {
+        let mut st = state.borrow_mut();
+        // Let the dialog capture chords that are registered system-wide.
+        st.hotkeys = None;
+        st.keymap.clone()
+    };
+    let edited = wx_utils::shortcuts::prompt_for_shortcuts(&ui.frame, &current);
+    let mut st = state.borrow_mut();
+    let mut spoken = None;
+    if let Some(keymap) = edited
+        && keymap != current
+    {
+        st.keymap = keymap;
+        relabel_menus(ui, &st);
+        spoken = Some(match st.keymap.save(&st.config_dir) {
+            Ok(()) => s::SHORTCUTS_SAVED.to_owned(),
+            Err(e) => s::shortcuts_not_saved(&e.to_string()),
+        });
+    }
+    let taken = register_hotkeys(&mut st);
+    drop(st);
+    if let Some(text) = spoken {
+        say(ui, &text, Some(Priority::Medium));
+    }
+    if !taken.is_empty() {
+        say(ui, &s::hotkeys_taken(&taken), Some(Priority::High));
+    }
+}
+
 fn bind(ui: Ui, state: &Rc<RefCell<State>>) {
     {
         let state = state.clone();
         ui.frame.on_menu(move |event: Event| {
             let id = event.get_id();
             match id {
+                ID_SHORTCUTS => edit_shortcuts(&ui, &state),
                 ID_LOG_OUT => log_out(&ui, &state),
                 ID_EXIT => {
                     ui.frame.close(true);
                 }
-                ID_PAUSE => toggle_pause(&ui, &state),
-                ID_STOP => stop(&ui, &state),
-                ID_VOLUME_UP => change_volume(&ui, &state, VOLUME_STEP),
-                ID_VOLUME_DOWN => change_volume(&ui, &state, -VOLUME_STEP),
-                ID_POSITION => {
+                ID_CLEAR_QUEUE => {
                     let st = state.borrow();
-                    if st.now.is_some() {
-                        st.send(Command::QueryPosition);
-                    } else {
-                        say(&ui, s::NOTHING_PLAYING_SPOKEN, Some(Priority::High));
-                    }
-                }
-                ID_BACK => go_back(&ui, &state),
-                ID_SEARCH => {
-                    ui.search.set_focus();
-                    ui.search.select_all();
-                }
-                _ if (ID_KIND..ID_KIND + 4).contains(&id) => {
-                    set_kind(&ui, &state, Kind::ALL[(id - ID_KIND) as usize]);
+                    st.send(Command::ClearQueue { keep_current: st.now.is_some() || st.loading });
+                    drop(st);
+                    say(&ui, s::QUEUE_CLEARED, Some(Priority::Medium));
                 }
                 _ if (ID_QUALITY..ID_QUALITY + 4).contains(&id) => {
                     let q = Quality::ALL_BEST_FIRST[(id - ID_QUALITY) as usize];
@@ -457,7 +621,10 @@ fn bind(ui: Ui, state: &Rc<RefCell<State>>) {
                     drop(st);
                     say(&ui, &s::quality_set(q), Some(Priority::Medium));
                 }
-                _ => event.skip(true),
+                _ => match action_of(id) {
+                    Some(action) => act(&ui, &state, action),
+                    None => event.skip(true),
+                },
             }
         });
     }
@@ -581,13 +748,15 @@ fn bind(ui: Ui, state: &Rc<RefCell<State>>) {
     }
     {
         // Enter never reaches a list box's own key handler (the dialog navigation takes
-        // it), but CHAR_HOOK sees real key presses first.
+        // it), but CHAR_HOOK sees real key presses first. Shift+Enter and Ctrl+Enter are
+        // menu shortcuts and are left to the menu.
         let state = state.clone();
         ui.frame.on_char_hook(move |event| {
             if let WindowEventData::Keyboard(key) = &event
                 && ui.results.has_focus()
                 && !key.control_down()
                 && !key.alt_down()
+                && !key.shift_down()
             {
                 match key.get_key_code() {
                     Some(WXK_RETURN | WXK_NUMPAD_ENTER) => {
@@ -606,10 +775,146 @@ fn bind(ui: Ui, state: &Rc<RefCell<State>>) {
             event.skip(true);
         });
     }
+
+    // The queue. The list takes Tab and Enter itself, and shows its hook every key.
+    {
+        let state = state.clone();
+        ui.queue.on_key_down(move |event| {
+            let WindowEventData::Keyboard(key) = event else { return false };
+            if key.control_down() || key.alt_down() || key.shift_down() {
+                return false;
+            }
+            match key.get_key_code() {
+                Some(WXK_RETURN | WXK_NUMPAD_ENTER) => {
+                    play_selected_entry(&ui, &state);
+                    true
+                }
+                Some(WXK_DELETE | WXK_NUMPAD_DELETE) => {
+                    if let Some(id) = ui.queue.selected().filter(|id| *id != NO_ENTRY) {
+                        state.borrow().send(Command::RemoveEntry(id));
+                    }
+                    true
+                }
+                _ => false,
+            }
+        });
+    }
+    {
+        let state = state.clone();
+        ui.queue.on_activate(move || play_selected_entry(&ui, &state));
+    }
+    {
+        let state = state.clone();
+        ui.queue.on_space(move || toggle_pause(&ui, &state));
+    }
 }
 
-/// Drains the engine's events on the GUI thread, where widgets may be touched.
-fn poll(ui: Ui, state: &Rc<RefCell<State>>, rx: Receiver<CoreEvent>) -> &'static Timer<Frame> {
+fn play_selected_entry(ui: &Ui, state: &Rc<RefCell<State>>) {
+    if let Some(id) = ui.queue.selected().filter(|id| *id != NO_ENTRY) {
+        state.borrow().send(Command::PlayEntry(id));
+    }
+}
+
+/// Carries out a command from the menu, a system-wide hotkey or a media key.
+fn act(ui: &Ui, state: &Rc<RefCell<State>>, action: Action) {
+    if state.borrow().view != View::Main {
+        return;
+    }
+    match action {
+        Action::PlayPause => toggle_pause(ui, state),
+        Action::Stop => stop(ui, state),
+        Action::Next => state.borrow().send(Command::Next),
+        Action::Previous => state.borrow().send(Command::Previous),
+        Action::Forward => seek(ui, state, SEEK_SHORT),
+        Action::Back => seek(ui, state, -SEEK_SHORT),
+        Action::ForwardLong => seek(ui, state, SEEK_LONG),
+        Action::BackLong => seek(ui, state, -SEEK_LONG),
+        Action::VolumeUp => change_volume(ui, state, VOLUME_STEP),
+        Action::VolumeDown => change_volume(ui, state, -VOLUME_STEP),
+        Action::SayTime => {
+            let st = state.borrow();
+            if st.now.is_some() {
+                st.send(Command::QueryPosition);
+            } else {
+                drop(st);
+                say(ui, s::NOTHING_PLAYING_SPOKEN, Some(Priority::High));
+            }
+        }
+        Action::Shuffle => {
+            let mut st = state.borrow_mut();
+            let on = !st.queue.shuffle;
+            st.queue.shuffle = on;
+            st.send(Command::SetShuffle(on));
+            relabel_menus(ui, &st);
+            drop(st);
+            say(ui, s::shuffle_set(on), Some(Priority::Medium));
+        }
+        Action::Repeat => {
+            let mut st = state.borrow_mut();
+            let repeat = match st.queue.repeat {
+                Repeat::Off => Repeat::All,
+                Repeat::All => Repeat::One,
+                Repeat::One => Repeat::Off,
+            };
+            st.queue.repeat = repeat;
+            st.send(Command::SetRepeat(repeat));
+            relabel_menus(ui, &st);
+            drop(st);
+            say(ui, s::repeat_set(repeat), Some(Priority::Medium));
+        }
+        Action::AddToQueue => add_selected(ui, state, false),
+        Action::PlayNext => add_selected(ui, state, true),
+        Action::GoToQueue => {
+            // On the current track, chosen before the focus moves so it's read once.
+            let current = state.borrow().queue.current;
+            if let Some(id) = current {
+                ui.queue.select(Some(&id));
+            }
+            ui.queue.set_focus();
+        }
+        Action::ShowTracks | Action::ShowAlbums | Action::ShowArtists | Action::ShowPlaylists => {
+            if let Some(kind) = Kind::ALL.into_iter().find(|k| k.action() == action) {
+                set_kind(ui, state, kind);
+            }
+        }
+        Action::GoBack => go_back(ui, state),
+        Action::GoToSearch => {
+            ui.search.set_focus();
+            ui.search.select_all();
+        }
+    }
+}
+
+fn media_key(ui: &Ui, state: &Rc<RefCell<State>>, event: MediaControlEvent) {
+    tracing::debug!("media key {event:?}");
+    let (playing, paused) = {
+        let st = state.borrow();
+        (st.now.is_some(), st.paused)
+    };
+    match event {
+        MediaControlEvent::Play if playing && !paused => {}
+        MediaControlEvent::Pause if !playing || paused => {}
+        MediaControlEvent::Play | MediaControlEvent::Pause | MediaControlEvent::Toggle => {
+            act(ui, state, Action::PlayPause);
+        }
+        MediaControlEvent::Next => act(ui, state, Action::Next),
+        MediaControlEvent::Previous => act(ui, state, Action::Previous),
+        MediaControlEvent::Stop => act(ui, state, Action::Stop),
+        MediaControlEvent::Seek(SeekDirection::Forward) => act(ui, state, Action::Forward),
+        MediaControlEvent::Seek(SeekDirection::Backward) => act(ui, state, Action::Back),
+        MediaControlEvent::SeekBy(direction, by) => {
+            let secs = by.as_secs_f64();
+            seek(ui, state, if direction == SeekDirection::Forward { secs } else { -secs });
+        }
+        MediaControlEvent::SetPosition(at) if playing => {
+            state.borrow().send(Command::SeekTo(at.0.as_secs_f64()));
+        }
+        _ => {}
+    }
+}
+
+/// Drains the channel on the GUI thread, where widgets may be touched.
+fn poll(ui: Ui, state: &Rc<RefCell<State>>, rx: Receiver<Incoming>) -> &'static Timer<Frame> {
     let timer: &'static Timer<Frame> = Box::leak(Box::new(Timer::new(&ui.frame)));
     let state = state.clone();
     // A modal opened while handling an event runs its own loop, in which this timer still
@@ -619,8 +924,12 @@ fn poll(ui: Ui, state: &Rc<RefCell<State>>, rx: Receiver<CoreEvent>) -> &'static
         if busy.replace(true) {
             return;
         }
-        while let Ok(event) = rx.try_recv() {
-            handle(&ui, &state, event);
+        while let Ok(incoming) = rx.try_recv() {
+            match incoming {
+                Incoming::Core(event) => handle(&ui, &state, *event),
+                Incoming::Hotkey(action) => act(&ui, &state, action),
+                Incoming::Media(event) => media_key(&ui, &state, event),
+            }
         }
         busy.set(false);
     });
@@ -646,10 +955,13 @@ fn handle(ui: &Ui, state: &Rc<RefCell<State>>, event: CoreEvent) {
             let mut st = state.borrow_mut();
             st.volume = settings.volume;
             st.quality = settings.quality;
+            st.queue.shuffle = settings.shuffle;
+            st.queue.repeat = settings.repeat;
             if let Some(bar) = ui.frame.get_menu_bar() {
                 let i = Quality::ALL_BEST_FIRST.iter().position(|q| *q == settings.quality).unwrap_or(0);
                 bar.check_item(ID_QUALITY + i as i32, true);
             }
+            relabel_menus(ui, &st);
             match account {
                 Some(a) => {
                     st.view = View::Main;
@@ -721,6 +1033,9 @@ fn handle(ui: &Ui, state: &Rc<RefCell<State>>, event: CoreEvent) {
             st.stack.truncate(1);
             st.now = None;
             st.loading = false;
+            if let Some(m) = st.media.as_mut() {
+                m.stopped();
+            }
             ui.now.change_value(s::NOTHING_PLAYING);
             ui.frame.set_title(&s::window_title(None));
             ui.login_browser.set_focus();
@@ -764,8 +1079,12 @@ fn handle(ui: &Ui, state: &Rc<RefCell<State>>, event: CoreEvent) {
             st.paused = false;
             ui.now.change_value(&s::now_playing_text(&now, false));
             ui.frame.set_title(&s::window_title(Some(&now)));
+            if let Some(m) = st.media.as_mut() {
+                m.playing(&now);
+            }
             let spoken = s::now_playing_spoken(&now);
             st.now = Some(now);
+            refresh_queue(ui, &st);
             drop(st);
             say(ui, &spoken, Some(Priority::Medium));
         }
@@ -775,6 +1094,10 @@ fn handle(ui: &Ui, state: &Rc<RefCell<State>>, event: CoreEvent) {
             if let Some(now) = &st.now {
                 ui.now.change_value(&s::now_playing_text(now, paused));
             }
+            if let Some(m) = st.media.as_mut() {
+                m.paused(paused, None);
+            }
+            refresh_queue(ui, &st);
             drop(st);
             say(ui, if paused { s::PAUSED } else { s::RESUMED }, Some(Priority::High));
         }
@@ -786,6 +1109,17 @@ fn handle(ui: &Ui, state: &Rc<RefCell<State>>, event: CoreEvent) {
             end_track(ui, state);
             say(ui, &s::finished(&track), Some(Priority::Low));
         }
+        CoreEvent::Queue(view) => {
+            let mut st = state.borrow_mut();
+            let before: HashSet<u64> = st.queue.rows.iter().map(|r| r.id).collect();
+            st.queue = view;
+            relabel_menus(ui, &st);
+            fill_queue(ui, &st, &before);
+        }
+        CoreEvent::Added { count, next } => say(ui, &s::added(count, next), Some(Priority::Medium)),
+        CoreEvent::QueueEdge { forward } => {
+            say(ui, if forward { s::END_OF_QUEUE } else { s::START_OF_QUEUE }, Some(Priority::High));
+        }
         CoreEvent::Position { secs, duration } => match secs {
             Some(secs) => say(ui, &s::position(secs, duration), Some(Priority::High)),
             None => say(ui, s::NOTHING_PLAYING_SPOKEN, Some(Priority::High)),
@@ -794,12 +1128,49 @@ fn handle(ui: &Ui, state: &Rc<RefCell<State>>, event: CoreEvent) {
     }
 }
 
+/// Fills the queue list. `before` holds the entries it showed: when none of them is left,
+/// it's a new queue, and the selection goes to the track playing.
+fn fill_queue(ui: &Ui, st: &State, before: &HashSet<u64>) {
+    let q = &st.queue;
+    if q.rows.is_empty() {
+        ui.queue.update_labelled(vec![(NO_ENTRY, s::QUEUE_EMPTY.to_owned())], Select::Start);
+        return;
+    }
+    let current = match &st.now {
+        Some(now) if q.current == Some(now.entry) => {
+            if st.paused { s::RowState::Paused } else { s::RowState::Playing }
+        }
+        _ => s::RowState::Stopped,
+    };
+    let rows = q
+        .rows
+        .iter()
+        .map(|r| (r.id, s::queue_row(&r.track, (Some(r.id) == q.current).then_some(current))))
+        .collect();
+    let replaced = !q.rows.iter().any(|r| before.contains(&r.id));
+    let select = match q.current {
+        Some(id) if replaced => Select::Key(id),
+        _ => Select::Keep,
+    };
+    ui.queue.update_labelled(rows, select);
+}
+
 fn end_track(ui: &Ui, state: &Rc<RefCell<State>>) {
     let mut st = state.borrow_mut();
     st.now = None;
     st.paused = false;
+    if let Some(m) = st.media.as_mut() {
+        m.stopped();
+    }
     ui.now.change_value(s::NOTHING_PLAYING);
     ui.frame.set_title(&s::window_title(None));
+    refresh_queue(ui, &st);
+}
+
+/// Redraws the queue's rows in place, for a change of playing state.
+fn refresh_queue(ui: &Ui, st: &State) {
+    let shown: HashSet<u64> = st.queue.rows.iter().map(|r| r.id).collect();
+    fill_queue(ui, st, &shown);
 }
 
 fn failed(ui: &Ui, state: &Rc<RefCell<State>>, failure: &Failure) {
@@ -888,7 +1259,7 @@ fn set_kind(ui: &Ui, state: &Rc<RefCell<State>>, kind: Kind) {
     st.open_request = None;
     ui.kind.set_selection(kind.index() as u32);
     if let Some(bar) = ui.frame.get_menu_bar() {
-        bar.check_item(ID_KIND + kind.index() as i32, true);
+        bar.check_item(action_id(kind.action()), true);
     }
     fill_list(ui, &mut st);
 }
@@ -939,30 +1310,38 @@ fn fill_list(ui: &Ui, st: &mut State) {
     ui.panel.layout();
 }
 
-/// Enter on a row: play a track, or open an album, artist or playlist.
-fn activate(ui: &Ui, state: &Rc<RefCell<State>>) {
-    let Some(index) = ui.results.get_selection() else { return };
-    let index = index as usize;
-    let mut st = state.borrow_mut();
+/// A selected result: tracks play from the list they're in; containers open.
+enum Picked {
+    /// The list's tracks, and which one is selected.
+    Tracks(Vec<TrackItem>, usize),
+    Container(Container),
+}
+
+fn picked(ui: &Ui, st: &State) -> Option<Picked> {
+    let index = ui.results.get_selection()? as usize;
     if !st.rows_are_items {
-        return;
+        return None;
     }
-    enum Action {
-        Play(TrackItem),
-        Open(Container),
+    match &st.top().screen {
+        Screen::Container { tracks, .. } => (index < tracks.len()).then(|| Picked::Tracks(tracks.clone(), index)),
+        Screen::Search => {
+            let r = st.results.as_ref()?;
+            match st.kind {
+                Kind::Tracks => (index < r.tracks.len()).then(|| Picked::Tracks(r.tracks.clone(), index)),
+                Kind::Albums => r.albums.get(index).cloned().map(|a| Picked::Container(Container::Album(a))),
+                Kind::Artists => r.artists.get(index).cloned().map(|a| Picked::Container(Container::Artist(a))),
+                Kind::Playlists => r.playlists.get(index).cloned().map(|p| Picked::Container(Container::Playlist(p))),
+            }
+        }
     }
-    let action = match &st.top().screen {
-        Screen::Container { tracks, .. } => tracks.get(index).cloned().map(Action::Play),
-        Screen::Search => st.results.as_ref().and_then(|r| match st.kind {
-            Kind::Tracks => r.tracks.get(index).cloned().map(Action::Play),
-            Kind::Albums => r.albums.get(index).cloned().map(|a| Action::Open(Container::Album(a))),
-            Kind::Artists => r.artists.get(index).cloned().map(|a| Action::Open(Container::Artist(a))),
-            Kind::Playlists => r.playlists.get(index).cloned().map(|p| Action::Open(Container::Playlist(p))),
-        }),
-    };
-    match action {
-        Some(Action::Play(track)) => st.send(Command::Play(track)),
-        Some(Action::Open(container)) => {
+}
+
+/// Enter on a row: play from this track on, or open an album, artist or playlist.
+fn activate(ui: &Ui, state: &Rc<RefCell<State>>) {
+    let mut st = state.borrow_mut();
+    match picked(ui, &st) {
+        Some(Picked::Tracks(tracks, start)) => st.send(Command::PlayTracks { tracks, start }),
+        Some(Picked::Container(container)) => {
             let request = st.request_id();
             st.open_request = Some(request);
             let text = s::opening(&container);
@@ -974,13 +1353,37 @@ fn activate(ui: &Ui, state: &Rc<RefCell<State>>) {
     }
 }
 
+/// Adds the selected result to the queue: a track, or a container's tracks.
+fn add_selected(ui: &Ui, state: &Rc<RefCell<State>>, next: bool) {
+    let st = state.borrow();
+    match picked(ui, &st) {
+        Some(Picked::Tracks(tracks, index)) => {
+            st.send(Command::AddToQueue { tracks: vec![tracks[index].clone()], next });
+        }
+        Some(Picked::Container(container)) => st.send(Command::AddContainerToQueue { container, next }),
+        None => {
+            drop(st);
+            say(ui, s::SELECT_A_RESULT, Some(Priority::High));
+        }
+    }
+}
+
+/// Pauses or resumes; with nothing playing, starts the queue where it stands.
 fn toggle_pause(ui: &Ui, state: &Rc<RefCell<State>>) {
     let st = state.borrow();
     if st.now.is_some() {
         st.send(Command::TogglePause);
-    } else {
-        drop(st);
-        say(ui, s::NOTHING_PLAYING_SPOKEN, Some(Priority::High));
+        return;
+    }
+    let q = &st.queue;
+    let resume = q.current.or_else(|| q.rows.first().map(|r| r.id));
+    match resume {
+        Some(id) if !st.loading => st.send(Command::PlayEntry(id)),
+        Some(_) => {}
+        None => {
+            drop(st);
+            say(ui, s::NOTHING_PLAYING_SPOKEN, Some(Priority::High));
+        }
     }
 }
 
@@ -989,6 +1392,16 @@ fn stop(ui: &Ui, state: &Rc<RefCell<State>>) {
     if st.now.is_some() || st.loading {
         st.loading = false;
         st.send(Command::Stop);
+    } else {
+        drop(st);
+        say(ui, s::NOTHING_PLAYING_SPOKEN, Some(Priority::High));
+    }
+}
+
+fn seek(ui: &Ui, state: &Rc<RefCell<State>>, secs: f64) {
+    let st = state.borrow();
+    if st.now.is_some() {
+        st.send(Command::SeekBy(secs));
     } else {
         drop(st);
         say(ui, s::NOTHING_PLAYING_SPOKEN, Some(Priority::High));

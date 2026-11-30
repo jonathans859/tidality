@@ -3,6 +3,8 @@
 // No console window in release builds: a screen reader would list it as a second window.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod keymap;
+mod media;
 mod strings;
 mod ui;
 
