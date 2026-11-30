@@ -17,3 +17,6 @@ serde.workspace = true
 serde_json.workspace = true
 bytes.workspace = true
 stream-download.workspace = true
+
+[dev-dependencies]
+rustls.workspace = true

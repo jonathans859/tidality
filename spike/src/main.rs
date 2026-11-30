@@ -130,6 +130,7 @@ pub async fn open_session(args: &[String]) -> Result<Session> {
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    tidality_core::install_tls_provider();
     let args: Vec<String> = std::env::args().skip(1).collect();
     let Some(cmd) = args.first().map(String::as_str) else {
         print!("{USAGE}");

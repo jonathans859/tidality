@@ -31,6 +31,7 @@ fn decode(mut source: Box<dyn Source>, seek: Option<f64>, frames: Option<usize>)
 }
 
 async fn open_both(base: &str) -> (Box<dyn Source>, Box<dyn Source>) {
+    let _ = rustls::crypto::ring::default_provider().install_default();
     let http = reqwest::Client::new();
     let mpd = http.get(format!("{base}out.mpd")).send().await.unwrap().text().await.unwrap();
     // ffmpeg writes relative URLs; TIDAL's are absolute.

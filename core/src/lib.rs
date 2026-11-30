@@ -12,3 +12,9 @@ pub use quality::Quality;
 pub use session::{DeviceLogin, LoginKind, PlaybackInfo, Session, TrackSummary};
 
 pub use tidlers::TidalError;
+
+/// Installs the TLS crypto provider (ring) for every HTTP client in the
+/// process. Call once at startup, before any request.
+pub fn install_tls_provider() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+}

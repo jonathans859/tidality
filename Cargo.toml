@@ -1,6 +1,7 @@
 [workspace]
 resolver = "3"
 members = ["core", "player", "spike"]
+exclude = ["vendor/tidlers"]
 
 [workspace.package]
 version = "0.1.0"
@@ -13,7 +14,9 @@ tidality-core = { path = "core" }
 tidality-player = { path = "player" }
 tidlers = "0.6"
 tokio = { version = "1.54", features = ["rt-multi-thread", "macros", "sync", "time"] }
-reqwest = { version = "0.13", default-features = false, features = ["rustls", "http2"] }
+reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "http2"] }
+# TLS through ring, not aws-lc-rs: 0.87 MB smaller, no extra C library to build.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
@@ -30,5 +33,11 @@ stream-download = { version = "0.25", default-features = false, features = ["req
 lto = true
 codegen-units = 1
 strip = true
-opt-level = 3
+# "s" is 27 % smaller than 3; FLAC decoding cost showed no measurable difference.
+opt-level = "s"
 panic = "abort"
+
+# tidlers 0.6.0 with `default-features = false` on reqwest, so it no longer
+# pulls in aws-lc-rs. Remove once upstream makes TLS a feature choice.
+[patch.crates-io]
+tidlers = { path = "vendor/tidlers" }

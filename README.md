@@ -12,6 +12,8 @@ Status: **Phase 0 (spike)**. There is no app yet, only a command-line tool that 
 | `tidality-player` | `player/` | Manifest parsing (JSON and DASH MPD), the DASH fMP4-to-FLAC remux, HTTP streaming, decoding with Symphonia, output with cpal |
 | `tidality-spike` | `spike/` | Phase 0 command-line tool. It goes away once the app exists. |
 
+`vendor/tidlers` is tidlers 0.6.0 with one change: its reqwest dependency has `default-features = false`, so TLS goes through `ring` and not the bigger aws-lc-rs. It's wired in through `[patch.crates-io]` and goes away once upstream offers that choice.
+
 `tidality-player` doesn't depend on the API crate. It takes a manifest's MIME type and text, so both crates can later be wrapped for other front ends.
 
 ## Building
@@ -21,7 +23,7 @@ You need Rust 1.95 or newer (stable).
 ### Windows
 
 1. Install Rust with [rustup](https://rustup.rs) and the MSVC toolchain.
-2. Install the Visual Studio Build Tools with the "Desktop development with C++" workload. The TLS library (`aws-lc-sys`, through reqwest) compiles C code. Its build found MSVC by itself; `cl` didn't need to be on `PATH`.
+2. Install the Visual Studio Build Tools with the "Desktop development with C++" workload. `ring` (TLS) compiles a little C and assembly, and finds MSVC by itself; `cl` doesn't need to be on `PATH`.
 3. `cargo build --release`
 
 ### macOS
