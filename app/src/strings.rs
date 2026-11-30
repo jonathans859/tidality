@@ -4,8 +4,8 @@
 //! from the name.
 
 use tidality_core::{
-    AlbumItem, ArtistItem, AudioFormat, CollectionKind, Container, Failure, LoginKind, NowPlaying, PlayFailure,
-    PlaylistItem, Quality, Repeat, SearchResults, TrackItem,
+    AlbumItem, ArtistItem, AudioFormat, CollectionKind, Container, Entry, Failure, LoginKind, MixItem, NowPlaying,
+    Page, PlayFailure, PlaylistItem, Quality, Repeat, SearchResults, Section, TrackItem,
 };
 
 pub const APP_NAME: &str = "Tidality";
@@ -31,7 +31,6 @@ pub const MENU_KIND_HELP: &str = "Show this kind of item, in your collection or 
 pub const CTX_PLAY_FROM_HERE: &str = "&Play from here";
 pub const CTX_PLAY: &str = "&Play";
 pub const CTX_OPEN: &str = "&Open";
-pub const CTX_OPEN_ARTIST: &str = "&Open top tracks";
 pub const CTX_REMOVE_FROM_QUEUE: &str = "&Remove from the queue";
 pub const CTX_REMOVE_FROM_PLAYLIST: &str = "&Remove from this playlist";
 pub const CTX_ARTISTS: &str = "Go to art&ist";
@@ -198,10 +197,16 @@ pub fn results_label(kind_index: usize) -> String {
 
 pub fn container_label(c: &Container) -> String {
     match c {
-        Container::Album(a) => format!("&Album {}:", a.title),
-        Container::Artist(a) => format!("&Top tracks by {}:", a.name),
-        Container::Playlist(p) => format!("&Playlist {}:", p.title),
+        Container::Album(a) => format!("&Album {}:", literal(&a.title)),
+        Container::Artist(a) => format!("&Top tracks by {}:", literal(&a.name)),
+        Container::Playlist(p) => format!("&Playlist {}:", literal(&p.title)),
+        Container::Mix(m) => format!("&Mix {}:", literal(&m.title)),
     }
+}
+
+/// A name in a label, where an `&` would otherwise make the next letter a mnemonic.
+fn literal(name: &str) -> String {
+    name.replace('&', "&&")
 }
 
 pub fn opening(c: &Container) -> String {
@@ -209,6 +214,7 @@ pub fn opening(c: &Container) -> String {
         Container::Album(a) => format!("Opening {}\u{2026}", a.title),
         Container::Artist(a) => format!("Opening {}\u{2026}", a.name),
         Container::Playlist(p) => format!("Opening {}\u{2026}", p.title),
+        Container::Mix(m) => format!("Opening {}\u{2026}", m.title),
     }
 }
 
@@ -217,6 +223,7 @@ pub fn opened(c: &Container, count: usize) -> String {
         Container::Album(a) => &a.title,
         Container::Artist(a) => return format!("Top tracks by {}: {}.", a.name, count_of(count, "track", "tracks")),
         Container::Playlist(p) => &p.title,
+        Container::Mix(m) => &m.title,
     };
     format!("{name}: {}.", count_of(count, "track", "tracks"))
 }
@@ -392,6 +399,7 @@ pub fn favorite_set(on: bool) -> &'static str {
 }
 
 pub const OWN_PLAYLIST_IN_COLLECTION: &str = "Your own playlists are always in your collection.";
+pub const NOT_COLLECTABLE: &str = "Mixes and pages can't be added to your collection.";
 pub const PLAYLIST_TITLE: &str = "Add to playlist";
 pub const PLAYLIST_CHOOSE: &str = "Choose a playlist:";
 pub const PLAYLIST_NEW: &str = "New playlist\u{2026}";
@@ -414,6 +422,79 @@ pub fn playlist_created(p: &PlaylistItem) -> String {
 
 pub fn removed_from_playlist(p: &PlaylistItem) -> String {
     format!("Removed from {}.", p.title)
+}
+
+// Discovery: pages, sections, mixes, links.
+pub const HOME_TITLE: &str = "Home";
+pub const OPENING_HOME: &str = "Opening Home\u{2026}";
+pub const OPENING_EXPLORE: &str = "Opening Explore\u{2026}";
+/// A section TIDAL gives no title.
+pub const UNTITLED_SECTION: &str = "More";
+pub const SHOW_ALL: &str = "Show all\u{2026}";
+pub const EMPTY_PAGE: &str = "This page has nothing Tidality can show.";
+pub const OPENING_LINK: &str = "Opening the link\u{2026}";
+pub const NOT_A_LINK: &str =
+    "Tidality can open tidal.com links to tracks, albums, artists, playlists and mixes, but not this.";
+pub const NO_RADIO: &str = "Radio starts from a track or an artist.";
+pub const CANT_QUEUE_PAGE: &str = "This opens a page; it has no tracks of its own.";
+
+pub fn page_label(title: &str) -> String {
+    format!("&{}:", literal(title))
+}
+
+pub fn opening_page(title: &str) -> String {
+    format!("Opening {title}\u{2026}")
+}
+
+pub fn opening_radio(name: &str) -> String {
+    format!("Starting radio from {name}\u{2026}")
+}
+
+/// A page with several sections: how many.
+pub fn page_opened(p: &Page) -> String {
+    format!("{}: {}.", page_title(p), count_of(p.sections.len(), "section", "sections"))
+}
+
+pub fn page_title(p: &Page) -> &str {
+    if p.title.is_empty() { HOME_TITLE } else { &p.title }
+}
+
+pub fn section_title(s: &Section) -> &str {
+    if s.title.trim().is_empty() { UNTITLED_SECTION } else { &s.title }
+}
+
+pub fn section_row(s: &Section) -> String {
+    let n = s.entries.len();
+    let count = if s.entries.iter().all(|e| matches!(e, Entry::Track(_))) {
+        count_of(n, "track", "tracks")
+    } else {
+        count_of(n, "item", "items")
+    };
+    format!("{} \u{2013} {count}", section_title(s))
+}
+
+pub fn section_opened(title: &str, n: usize) -> String {
+    format!("{title}: {}.", count_of(n, "item", "items"))
+}
+
+pub fn mix_row(m: &MixItem) -> String {
+    match &m.subtitle {
+        Some(sub) => format!("{} \u{2013} {sub}", m.title),
+        None => m.title.clone(),
+    }
+}
+
+/// A row of a section. `mixed`: the section holds several kinds, so each row says which.
+pub fn entry_row(e: &Entry, mixed: bool) -> String {
+    let (kind, row) = match e {
+        Entry::Track(t) => ("Track", track_row(t, false)),
+        Entry::Album(a) => ("Album", album_row(a)),
+        Entry::Artist(a) => ("Artist", artist_row(a)),
+        Entry::Playlist(p) => ("Playlist", playlist_row(p)),
+        Entry::Mix(m) => ("Mix", mix_row(m)),
+        Entry::Page(l) => return l.title.clone(),
+    };
+    if mixed { format!("{kind}: {row}") } else { row }
 }
 
 pub const NO_ALBUM: &str = "TIDAL doesn't say which album this is on.";

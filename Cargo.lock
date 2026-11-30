@@ -476,6 +476,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "doorbell"
+version = "0.1.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "06f1c53a5f4a9cdff01241989c0a163df2f5d1139cbee995a1a22f95c81ab9d9"
+dependencies = [
+ "windows",
+]
+
+[[package]]
 name = "educe"
 version = "0.8.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2423,6 +2432,7 @@ dependencies = [
 name = "tidality"
 version = "0.1.0"
 dependencies = [
+ "doorbell",
  "homeport",
  "key-chord",
  "live-region",

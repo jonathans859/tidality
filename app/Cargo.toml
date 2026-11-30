@@ -23,5 +23,7 @@ wx-utils = { version = "0.5.3", default-features = false, features = ["shortcuts
 # Media keys and the system's media controls (SMTC on Windows, Now Playing on macOS).
 # No default features: they are Linux's D-Bus backend.
 souvlaki = { version = "0.9.3", default-features = false }
+# One copy at a time: a second start hands its tidal.com link to the first and exits.
+doorbell = "0.1.2"
 serde.workspace = true
 serde_json.workspace = true

@@ -53,6 +53,9 @@ pub enum Action {
     AddToPlaylist,
     GoToAlbum,
     GoToArtist,
+    GoToHome,
+    GoToExplore,
+    Radio,
 }
 
 /// Which tab of the dialog, and which keymap.
@@ -69,7 +72,7 @@ impl Scope {
 }
 
 impl Action {
-    pub const ALL: [Action; 31] = [
+    pub const ALL: [Action; 34] = [
         Action::PlayPause,
         Action::Stop,
         Action::Next,
@@ -101,6 +104,9 @@ impl Action {
         Action::AddToPlaylist,
         Action::GoToAlbum,
         Action::GoToArtist,
+        Action::GoToHome,
+        Action::GoToExplore,
+        Action::Radio,
     ];
 
     /// Those that can work from other programs: playback only.
@@ -153,6 +159,9 @@ impl Action {
             Action::AddToPlaylist => "add_to_playlist",
             Action::GoToAlbum => "go_to_album",
             Action::GoToArtist => "go_to_artist",
+            Action::GoToHome => "go_to_home",
+            Action::GoToExplore => "go_to_explore",
+            Action::Radio => "radio",
         }
     }
 
@@ -195,6 +204,9 @@ impl Action {
             Action::AddToPlaylist => "Add to p&laylist\u{2026}",
             Action::GoToAlbum => "Go to a&lbum",
             Action::GoToArtist => "Go to art&ist",
+            Action::GoToHome => "&Home",
+            Action::GoToExplore => "E&xplore",
+            Action::Radio => "Ra&dio",
         }
     }
 
@@ -229,7 +241,10 @@ impl Action {
             Action::RemoveFromCollection => "Take the selected item out of your TIDAL collection",
             Action::AddToPlaylist => "Add the selected track, album or playlist to one of your playlists",
             Action::GoToAlbum => "Open the album the selected track is on",
-            Action::GoToArtist => "Open the top tracks of the selected item's artist",
+            Action::GoToArtist => "Open the page of the selected item's artist",
+            Action::GoToHome => "TIDAL's home page for you: mixes, recommendations, recently played",
+            Action::GoToExplore => "TIDAL's Explore page: genres, moods, decades, new music",
+            Action::Radio => "A mix of tracks like the selected track or artist",
         }
     }
 
@@ -283,6 +298,9 @@ impl Action {
                 Action::AddToPlaylist => "Ctrl+Shift+P",
                 Action::GoToAlbum => "Ctrl+Shift+A",
                 Action::GoToArtist => "Ctrl+Shift+R",
+                Action::GoToHome => "Ctrl+H",
+                Action::GoToExplore => "Ctrl+E",
+                Action::Radio => "Ctrl+Shift+M",
             },
             // Ctrl+Alt+Shift: NVDA and JAWS use Ctrl+Alt+arrows for tables.
             Scope::Global => match self {

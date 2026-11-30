@@ -2,7 +2,7 @@
 
 A lightweight, screen-reader-accessible TIDAL desktop client for Windows and macOS, written in Rust.
 
-Status: **Phase 2 (player)**. The app logs in, searches tracks, albums, artists and playlists, opens albums, playlists and an artist's top tracks, and plays them through a queue at up to Hi-Res, gaplessly where the format allows. Shortcuts can be changed, a few work from any program, and media keys work. Your collection comes in a later phase.
+Status: **Phase 4 (discovery)**. The app logs in, opens on your collection, searches tracks, albums, artists and playlists, browses TIDAL's Home and Explore pages, artist pages, mixes and radio, opens tidal.com links, and plays through a queue at up to Hi-Res, gaplessly where the format allows. It edits your collection and playlists. Shortcuts can be changed, a few work from any program, and media keys work. Settings, packaging and updates come next.
 
 ## Layout
 
@@ -54,12 +54,14 @@ The app is `target/release/tidality` (`.exe` on Windows). Not yet built or tried
 
 | Key | Does |
 | --- | --- |
-| Enter in the search field | Search tracks, albums, artists and playlists at once |
+| Enter in the search field | Search tracks, albums, artists and playlists at once, or open a pasted tidal.com link |
 | Down arrow in the search field | Go to the results |
 | Ctrl+1 to Ctrl+4 | Show tracks, albums, artists or playlists: of your collection, or of the search results |
 | Alt+Home | My collection: back to it from anywhere, onto the list |
 | F5 | Load the part of your collection shown again |
-| Enter on a result | Play the list from this track on, or open an album, playlist or artist (top tracks) |
+| Ctrl+H | Home: TIDAL's page for you (mixes, recommendations, recently played) |
+| Ctrl+E | Explore: genres, moods, decades, new music |
+| Enter on a result | Play the list from this track on, or open an album, playlist, mix, artist page or section |
 | Shift+Enter on a result | Add it to the end of the queue (a whole album or playlist too) |
 | Ctrl+Enter on a result | Play it next |
 | Backspace or Alt+Left | Back to the previous list |
@@ -79,7 +81,8 @@ The app is `target/release/tidality` (`.exe` on Windows). Not yet built or tried
 | Ctrl+L, Ctrl+Shift+L | Add the selected item to your collection, take it out |
 | Ctrl+Shift+P | Add the selected track, album or playlist to one of your playlists, or a new one |
 | Ctrl+Shift+A | Go to the selected track's album |
-| Ctrl+Shift+R | Go to the selected item's artist (with several, a menu to choose) |
+| Ctrl+Shift+R | Go to the selected item's artist page (with several artists, a menu to choose) |
+| Ctrl+Shift+M | Radio: a mix of tracks like the selected track or artist |
 | Delete on a result | In your collection, take it out; in one of your playlists, take the track out of it |
 | Applications key or Shift+F10 | The context menu of the selected result or queue track |
 
@@ -92,9 +95,15 @@ In the search field, the keys it edits with (Ctrl+Left, Shift+Right, Home…) st
 
 Changes are saved to `shortcuts.json` beside the settings, as differences from the defaults. Media keys (play/pause, next, previous, stop) work too, and Windows' media flyout shows the track.
 
-**The collection and context menus.** Tidality opens on your TIDAL collection, on the part you looked at last. A search puts its results over it, and Backspace goes back to it; so does Alt+Home, from anywhere. The *Show* box and Ctrl+1 to Ctrl+4 switch whichever of the two you're in. Each part of the collection is loaded when first shown and kept until it changes; F5 loads it again, for changes made in another app. The context menu of a result or queue track has what can be done with it: play or open it, play it next, queue it, add it to or take it out of your collection, add it to a playlist, take it out of the playlist you are in (your own playlists only), go to its album or artist. The commands that are in the menus too work on the queue's selection while the queue has the focus, and on the results' otherwise.
+**The collection and context menus.** Tidality opens on your TIDAL collection, on the part you looked at last. A search puts its results over it, and Backspace goes back to it; so does Alt+Home, from anywhere. The *Show* box and Ctrl+1 to Ctrl+4 switch whichever of the two you're in. Each part of the collection is loaded when first shown and kept until it changes; F5 loads it again, for changes made in another app. The context menu of a result or queue track has what can be done with it: play or open it, play it next, queue it, add it to or take it out of your collection, add it to a playlist, take it out of the playlist you are in (your own playlists only), go to its album or artist, start a radio from it. The commands that are in the menus too work on the queue's selection while the queue has the focus, and on the results' otherwise.
 
 Tidality doesn't ask TIDAL whether every search result is in your collection, so a result offers *Add to my collection* until a collection list has shown it there. Adding something twice does no harm. Your own playlists are always in your collection. Adding to a playlist doesn't check for tracks already in it.
+
+**Home, Explore and artists.** Ctrl+H and Ctrl+E open TIDAL's pages over your collection, in place of whatever was shown; Backspace goes back to the collection. A page lists its sections, such as "Custom mixes" or "Albums you'll enjoy", with how many items each has; Enter opens one. A section that holds several kinds of item says the kind before each. A section TIDAL shows only part of ends in *Show all…*, which loads the whole list. Enter on an artist, or *Go to artist*, opens the artist's page: top tracks, albums, EPs and singles, playlists, appearances and similar artists. Videos aren't listed. Each page is loaded when you open it, with one request.
+
+Home's sections have no *Show all…* yet: TIDAL serves those lists from an API the tidlers library doesn't reach.
+
+**Links.** Paste a tidal.com link (`https://tidal.com/browse/album/…`, `listen.tidal.com`, a `…/u` share link, or `tidal://`) into the search field and press Enter to open the track, album, artist, playlist or mix. Starting Tidality with a link as its argument does the same. Only one Tidality runs at a time for each settings folder: starting it again brings the running one to the front, handing it the link if there is one. Tidality doesn't register itself for tidal.com links yet; that comes with the installer.
 
 **The queue** sits between the results and *Now playing*. Its current track starts with "Playing:", "Paused:" or "Stopped:". Rows change without being read out again; track changes are spoken. When the next track has the same sample rate and channels, it is lined up 20 seconds before the end and follows without a gap; otherwise there is a short break while the output reopens. The queue isn't kept when Tidality closes yet. *Queue, Clear the queue* empties it, except for a track that is playing.
 
@@ -120,7 +129,8 @@ The binary is `target/release/tidality-spike`. Run it with no arguments for the 
    - `tidality-spike login-device` is the device-code login. It is simpler but gets at most LOSSLESS (16-bit/44.1 kHz).
 3. `tidality-spike search "artist title"` lists tracks with their tiers.
 4. `tidality-spike resolve <id>` reports what TIDAL returns for all four tiers.
-5. `tidality-spike play <id> HI_RES_LOSSLESS --volume 0.2 --script "10:fwd=30,20:back=5,30:seek=120,40:stop"` plays the track with scripted seeks, reporting position, seek times and underruns.
+5. `tidality-spike page explore`, `page home`, `page artist <id>`, `radio track <id>` and `link "<tidal.com link>"` show what the discovery code reads, without changing anything.
+6. `tidality-spike play <id> HI_RES_LOSSLESS --volume 0.2 --script "10:fwd=30,20:back=5,30:seek=120,40:stop"` plays the track with scripted seeks, reporting position, seek times and underruns.
 
 The spike and, for now, the app keep the login (tokens included) as plain files in the config folder. Moving them to the system credential store is planned.
 

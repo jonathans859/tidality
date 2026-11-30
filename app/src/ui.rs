@@ -19,8 +19,8 @@ use live_region::Priority;
 use quiet_list::{QuietList, Select};
 use souvlaki::{MediaControlEvent, SeekDirection};
 use tidality_core::{
-    ArtistItem, CollectionKind, Command, Container, Engine, Event as CoreEvent, EventSink, Failure, Favorite, Listing,
-    NowPlaying, Quality, QueueView, Repeat, SearchResults, TrackItem, TrackSource,
+    ArtistItem, CollectionKind, Command, Container, Engine, Entry, Event as CoreEvent, EventSink, Failure, Favorite,
+    Link, Listing, NowPlaying, Page, PageLink, Quality, QueueView, Repeat, SearchResults, TrackItem, TrackSource,
 };
 use wx_utils::global_hotkeys::GlobalHotkeys;
 use wxdragon::prelude::*;
@@ -62,6 +62,8 @@ enum Incoming {
     Core(Box<CoreEvent>),
     Hotkey(Action),
     Media(MediaControlEvent),
+    /// What a copy started later was given (see `main`), or this copy at its start.
+    Ring(Vec<String>),
 }
 
 struct Forward(Sender<Incoming>);
@@ -146,6 +148,10 @@ enum Screen {
     Search,
     /// `positions[i]`: where `tracks[i]` is in the container.
     Container { container: Container, tracks: Vec<TrackItem>, positions: Vec<usize> },
+    /// One of TIDAL's pages, listing its sections.
+    Page { page: Page },
+    /// A section of a page; `more` is listed last, as "Show all".
+    Section { title: String, entries: Vec<Entry>, more: Option<PageLink> },
 }
 
 struct Place {
@@ -211,6 +217,10 @@ struct State {
     next_request: u64,
     search_request: Option<u64>,
     open_request: Option<u64>,
+    /// What `open_request` brings replaces everything above the collection (Home, Explore).
+    open_at_root: bool,
+    /// A link given before the main view was up, to open once it is.
+    pending_link: Option<Link>,
     now: Option<NowPlaying>,
     queue: QueueView,
     /// A play request is on its way.
@@ -245,11 +255,13 @@ impl State {
     }
 }
 
-pub fn run(config_dir: PathBuf) {
-    let _ = wxdragon::main(move |_| build(config_dir.clone()));
+/// `door`: where copies started later ring (see `main`). `args`: what this copy was given.
+pub fn run(config_dir: PathBuf, door: Option<doorbell::Door>, args: Vec<String>) {
+    let door = RefCell::new(door);
+    let _ = wxdragon::main(move |_| build(config_dir.clone(), door.borrow_mut().take(), args.clone()));
 }
 
-fn build(config_dir: PathBuf) {
+fn build(config_dir: PathBuf, door: Option<doorbell::Door>, args: Vec<String>) {
     let (keymap, keymap_problem) = Keymap::load(&config_dir);
     let frame = Frame::builder().with_title(s::APP_NAME).with_size(Size::new(720, 600)).build();
     frame.set_menu_bar(menu_bar(&keymap));
@@ -257,6 +269,15 @@ fn build(config_dir: PathBuf) {
     let ui = build_controls(frame);
 
     let (tx, rx) = mpsc::channel::<Incoming>();
+    if !args.is_empty() {
+        let _ = tx.send(Incoming::Ring(args));
+    }
+    if let Some(door) = door {
+        let tx = tx.clone();
+        door.listen(move |message| {
+            let _ = tx.send(Incoming::Ring(message));
+        });
+    }
     let engine = match Engine::start(config_dir.clone(), Arc::new(Forward(tx.clone()))) {
         Ok(e) => Some(e),
         Err(e) => {
@@ -297,6 +318,8 @@ fn build(config_dir: PathBuf) {
         next_request: 0,
         search_request: None,
         open_request: None,
+        open_at_root: false,
+        pending_link: None,
         now: None,
         queue: QueueView { rows: Vec::new(), current: None, shuffle: false, repeat: Repeat::Off },
         loading: false,
@@ -397,6 +420,8 @@ fn menu_bar(keymap: &Keymap) -> MenuBar {
     let view = Menu::builder().build();
     add(&view, Action::GoToCollection, ItemKind::Normal);
     add(&view, Action::RefreshCollection, ItemKind::Normal);
+    add(&view, Action::GoToHome, ItemKind::Normal);
+    add(&view, Action::GoToExplore, ItemKind::Normal);
     view.append_separator();
     for kind in Kind::ALL {
         add(&view, kind.action(), ItemKind::Radio);
@@ -407,6 +432,7 @@ fn menu_bar(keymap: &Keymap) -> MenuBar {
     view.append_separator();
     add(&view, Action::GoToAlbum, ItemKind::Normal);
     add(&view, Action::GoToArtist, ItemKind::Normal);
+    add(&view, Action::Radio, ItemKind::Normal);
 
 
     MenuBar::builder()
@@ -968,6 +994,9 @@ fn act(ui: &Ui, state: &Rc<RefCell<State>>, action: Action) {
         | Action::GoToAlbum
         | Action::GoToArtist
         | Action::GoToCollection
+        | Action::GoToHome
+        | Action::GoToExplore
+        | Action::Radio
         | Action::RefreshCollection => {}
     }
 }
@@ -1016,6 +1045,7 @@ fn poll(ui: Ui, state: &Rc<RefCell<State>>, rx: Receiver<Incoming>) -> &'static 
                 Incoming::Core(event) => handle(&ui, &state, *event),
                 Incoming::Hotkey(action) => act(&ui, &state, action),
                 Incoming::Media(event) => media_key(&ui, &state, event),
+                Incoming::Ring(message) => ring(&ui, &state, message),
             }
         }
         busy.set(false);
@@ -1058,8 +1088,12 @@ fn handle(ui: &Ui, state: &Rc<RefCell<State>>, event: CoreEvent) {
                     items::load_collection(&mut st, kind);
                     fill_list(ui, &mut st);
                     ui.results.set_focus();
+                    let link = st.pending_link.take();
                     drop(st);
                     say(ui, &s::logged_in(a.username.as_deref(), a.subscription.as_deref(), a.kind), None);
+                    if let Some(link) = link {
+                        open_link(ui, state, link);
+                    }
                 }
                 None => {
                     st.view = View::Login;
@@ -1114,8 +1148,12 @@ fn handle(ui: &Ui, state: &Rc<RefCell<State>>, event: CoreEvent) {
             items::load_collection(&mut st, kind);
             fill_list(ui, &mut st);
             ui.results.set_focus();
+            let link = st.pending_link.take();
             drop(st);
             say(ui, &s::logged_in(a.username.as_deref(), a.subscription.as_deref(), a.kind), Some(Priority::Medium));
+            if let Some(link) = link {
+                open_link(ui, state, link);
+            }
         }
         CoreEvent::LoggedOut => {
             let mut st = state.borrow_mut();
@@ -1159,10 +1197,44 @@ fn handle(ui: &Ui, state: &Rc<RefCell<State>>, event: CoreEvent) {
                 return;
             }
             st.open_request = None;
+            if st.open_at_root {
+                st.stack.truncate(1);
+            }
             let summary = s::opened(&container, tracks.len());
             st.stack.push(Place { screen: Screen::Container { container, tracks, positions }, selection: 0 });
             fill_list(ui, &mut st);
             drop(st);
+            ui.results.set_focus();
+            say(ui, &summary, Some(Priority::Low));
+        }
+        CoreEvent::PageOpened { request, mut page } => {
+            let mut st = state.borrow_mut();
+            if st.open_request != Some(request) {
+                return;
+            }
+            st.open_request = None;
+            if page.sections.is_empty() {
+                drop(st);
+                say(ui, s::EMPTY_PAGE, Some(Priority::Medium));
+                return;
+            }
+            if st.open_at_root {
+                st.stack.truncate(1);
+            }
+            let (screen, summary) = if page.sections.len() == 1 {
+                // One section: straight to its rows, under the page's name.
+                let section = page.sections.remove(0);
+                let title = if page.title.is_empty() { s::section_title(&section).to_owned() } else { page.title };
+                let summary = s::section_opened(&title, section.entries.len());
+                (Screen::Section { title, entries: section.entries, more: section.more }, summary)
+            } else {
+                let summary = s::page_opened(&page);
+                (Screen::Page { page }, summary)
+            };
+            st.stack.push(Place { screen, selection: 0 });
+            fill_list(ui, &mut st);
+            drop(st);
+            ui.results.set_focus();
             say(ui, &summary, Some(Priority::Low));
         }
         CoreEvent::CollectionOpened { kind, listing, .. } => items::collection_opened(ui, state, kind, listing),
@@ -1357,6 +1429,14 @@ fn submit_search(ui: &Ui, state: &Rc<RefCell<State>>) {
     if query.is_empty() {
         return;
     }
+    if let Some(link) = tidality_core::links::parse(&query) {
+        open_link(ui, state, link);
+        return;
+    }
+    if tidality_core::links::is_tidal_address(&query) {
+        say(ui, s::NOT_A_LINK, Some(Priority::High));
+        return;
+    }
     let mut st = state.borrow_mut();
     let request = st.request_id();
     st.search_request = Some(request);
@@ -1413,6 +1493,40 @@ fn go_back(ui: &Ui, state: &Rc<RefCell<State>>) {
     }
 }
 
+/// Opens what a tidal.com link points to, on top of what's shown.
+fn open_link(ui: &Ui, state: &Rc<RefCell<State>>, link: Link) {
+    let mut st = state.borrow_mut();
+    let request = st.request_id();
+    st.open_request = Some(request);
+    st.open_at_root = false;
+    st.send(Command::OpenLink { request, link });
+    drop(st);
+    say(ui, s::OPENING_LINK, None);
+}
+
+/// Another copy was started (`message` holds its arguments), or this one with arguments:
+/// come to the front, and open the link if there is one.
+fn ring(ui: &Ui, state: &Rc<RefCell<State>>, message: Vec<String>) {
+    if ui.frame.is_shown() {
+        if ui.frame.is_iconized() {
+            ui.frame.iconize(false);
+        }
+        ui.frame.raise();
+    }
+    let Some(text) = message.iter().find(|a| !a.trim().is_empty()) else { return };
+    let Some(link) = tidality_core::links::parse(text) else {
+        say(ui, s::NOT_A_LINK, Some(Priority::High));
+        return;
+    };
+    let mut st = state.borrow_mut();
+    if st.view == View::Main {
+        drop(st);
+        open_link(ui, state, link);
+    } else {
+        st.pending_link = Some(link);
+    }
+}
+
 /// Fills the results list from the screen on top of the stack.
 fn fill_list(ui: &Ui, st: &mut State) {
     let kind = shown_kind(st);
@@ -1435,6 +1549,19 @@ fn fill_list(ui: &Ui, st: &mut State) {
                     if rows.is_empty() { (label, vec![empty.to_owned()], false) } else { (label, rows, true) }
                 }
             }
+        }
+        Screen::Page { page } => {
+            let rows = page.sections.iter().map(s::section_row).collect();
+            (s::page_label(s::page_title(page)), rows, true)
+        }
+        Screen::Section { title, entries, more } => {
+            let first = std::mem::discriminant(&entries[0]);
+            let mixed = entries.iter().any(|e| std::mem::discriminant(e) != first);
+            let mut rows: Vec<String> = entries.iter().map(|e| s::entry_row(e, mixed)).collect();
+            if more.is_some() {
+                rows.push(s::SHOW_ALL.to_owned());
+            }
+            (s::page_label(title), rows, true)
         }
         Screen::Container { container, tracks, .. } => {
             let numbered = matches!(container, Container::Album(_));
@@ -1475,26 +1602,47 @@ fn fill_list(ui: &Ui, st: &mut State) {
     ui.panel.layout();
 }
 
-/// Enter on a row: play from this track on, or open an album, artist or playlist.
+/// Enter on a row: play from this track on, open an album, artist, playlist or mix, or a
+/// page's section.
 fn activate(ui: &Ui, state: &Rc<RefCell<State>>) {
+    if open_section(ui, state) {
+        return;
+    }
     let item = items::listed_item(ui, &state.borrow());
     match item {
         Some(items::Item::Track { tracks, index }) => state.borrow().send(Command::PlayTracks { tracks, start: index }),
-        Some(item) => {
-            if let Some(container) = item.container() {
-                items::open_container(ui, state, container);
-            }
-        }
+        Some(item) => items::open_item(ui, state, &item),
         None => {}
     }
+}
+
+/// On a page, opens the selected section. Returns whether a page was shown.
+fn open_section(ui: &Ui, state: &Rc<RefCell<State>>) -> bool {
+    let mut st = state.borrow_mut();
+    let Screen::Page { page } = &st.top().screen else { return false };
+    let Some(section) = ui.results.get_selection().and_then(|i| page.sections.get(i as usize)) else { return true };
+    let title = s::section_title(section).to_owned();
+    let summary = s::section_opened(&title, section.entries.len());
+    let screen = Screen::Section { title, entries: section.entries.clone(), more: section.more.clone() };
+    st.open_request = None;
+    st.stack.push(Place { screen, selection: 0 });
+    fill_list(ui, &mut st);
+    drop(st);
+    say(ui, &summary, Some(Priority::Low));
+    true
 }
 
 /// Adds the selected item to the queue: a track, or a container's tracks.
 fn add_selected(ui: &Ui, state: &Rc<RefCell<State>>, next: bool) {
     let st = state.borrow();
-    match items::focused_item(ui, &st).map(|i| i.source()) {
-        Some(TrackSource::Tracks(tracks)) => st.send(Command::AddToQueue { tracks, next }),
-        Some(TrackSource::Container(container)) => st.send(Command::AddContainerToQueue { container, next }),
+    let item = items::focused_item(ui, &st);
+    match item.as_ref().map(items::Item::source) {
+        Some(Some(TrackSource::Tracks(tracks))) => st.send(Command::AddToQueue { tracks, next }),
+        Some(Some(TrackSource::Container(container))) => st.send(Command::AddContainerToQueue { container, next }),
+        Some(None) => {
+            drop(st);
+            say(ui, s::CANT_QUEUE_PAGE, Some(Priority::High));
+        }
         None => {
             drop(st);
             say(ui, s::SELECT_A_RESULT, Some(Priority::High));

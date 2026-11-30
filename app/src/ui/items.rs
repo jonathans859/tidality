@@ -7,8 +7,8 @@ use std::rc::Rc;
 
 use live_region::Priority;
 use tidality_core::{
-    AlbumItem, ArtistItem, CollectionKind, Command, Container, Favorite, Listing, PlaylistItem, TrackItem,
-    TrackSource,
+    AlbumItem, ArtistItem, CollectionKind, Command, Container, Entry, Favorite, Listing, MixItem, PageLink, PageRef,
+    PlaylistItem, RadioSeed, TrackItem, TrackSource,
 };
 use wxdragon::prelude::*;
 
@@ -86,6 +86,9 @@ pub(super) enum Item {
     Album(AlbumItem),
     Artist(ArtistItem),
     Playlist(PlaylistItem),
+    Mix(MixItem),
+    /// Another of TIDAL's pages: a genre, or a section's "Show all".
+    Link(PageLink),
     /// A queue entry.
     Queued { entry: u64, track: TrackItem },
 }
@@ -105,7 +108,7 @@ impl Item {
             Item::Album(a) => Some(Favorite::Album(a.id)),
             Item::Artist(a) => Some(Favorite::Artist(a.id)),
             Item::Playlist(p) if !p.owned => Some(Favorite::Playlist(p.uuid.clone())),
-            Item::Playlist(_) => None,
+            Item::Playlist(_) | Item::Mix(_) | Item::Link(_) => None,
             _ => self.track().map(|t| Favorite::Track(t.id)),
         }
     }
@@ -115,15 +118,23 @@ impl Item {
             Item::Album(a) => Some(Container::Album(a.clone())),
             Item::Artist(a) => Some(Container::Artist(a.clone())),
             Item::Playlist(p) => Some(Container::Playlist(p.clone())),
+            Item::Mix(m) => Some(Container::Mix(m.clone())),
             _ => None,
         }
     }
 
-    /// The tracks it stands for, to add somewhere.
-    pub(super) fn source(&self) -> TrackSource {
+    /// The tracks it stands for, to add somewhere. None for a page link.
+    pub(super) fn source(&self) -> Option<TrackSource> {
         match self.track() {
-            Some(t) => TrackSource::Tracks(vec![t.clone()]),
-            None => TrackSource::Container(self.container().expect("an item is a track or a container")),
+            Some(t) => Some(TrackSource::Tracks(vec![t.clone()])),
+            None => self.container().map(TrackSource::Container),
+        }
+    }
+
+    fn radio_seed(&self) -> Option<RadioSeed> {
+        match self {
+            Item::Artist(a) => Some(RadioSeed::Artist(a.clone())),
+            _ => self.track().map(|t| RadioSeed::Track(t.clone())),
         }
     }
 
@@ -155,6 +166,32 @@ pub(super) fn listed_item(ui: &Ui, st: &State) -> Option<Item> {
             Listing::Artists(a) => a.get(index).cloned().map(Item::Artist),
             Listing::Playlists(p) => p.get(index).cloned().map(Item::Playlist),
         },
+        Screen::Page { .. } => None,
+        Screen::Section { title, entries, more } => {
+            if index == entries.len() {
+                // "Show all" goes by the section's name.
+                return more.clone().map(|mut link| {
+                    if link.title.is_empty() {
+                        link.title.clone_from(title);
+                    }
+                    Item::Link(link)
+                });
+            }
+            Some(match entries.get(index)? {
+                Entry::Track(_) => {
+                    // Play from here plays on through the section's tracks.
+                    let tracks: Vec<TrackItem> =
+                        entries.iter().filter_map(|e| if let Entry::Track(t) = e { Some(t.clone()) } else { None }).collect();
+                    let at = entries[..index].iter().filter(|e| matches!(e, Entry::Track(_))).count();
+                    Item::Track { tracks, index: at }
+                }
+                Entry::Album(a) => Item::Album(a.clone()),
+                Entry::Artist(a) => Item::Artist(a.clone()),
+                Entry::Playlist(p) => Item::Playlist(p.clone()),
+                Entry::Mix(m) => Item::Mix(m.clone()),
+                Entry::Page(l) => Item::Link(l.clone()),
+            })
+        }
         Screen::Search => {
             let r = st.results.as_ref()?;
             match st.kind {
@@ -187,7 +224,7 @@ fn own_playlist_shown(st: &State) -> Option<PlaylistItem> {
     }
 }
 
-enum Entry {
+enum MenuEntry {
     Action(Action),
     Plain(i32, String),
     Artists(Vec<ArtistItem>),
@@ -199,52 +236,62 @@ pub(super) fn show_menu(ui: &Ui, state: &Rc<RefCell<State>>, on_queue: bool) {
     if st.view != super::View::Main {
         return;
     }
+    let enter = |label: &str| wx_utils::menu_label(label, "Enter");
+    if !on_queue && matches!(st.top().screen, Screen::Page { .. }) {
+        // A page's rows are its sections, which only open.
+        drop(st);
+        let mut menu = Menu::builder().build();
+        menu.append(ID_CTX_OPEN, &enter(s::CTX_OPEN), "", ItemKind::Normal);
+        ui.results.popup_menu(&mut menu, None);
+        return;
+    }
     let item = if on_queue { queued_item(ui, &st) } else { listed_item(ui, &st) };
     let Some(item) = item else { return };
-    let enter = |label: &str| wx_utils::menu_label(label, "Enter");
     let mut first = Vec::new();
     match &item {
-        Item::Track { .. } => first.push(Entry::Plain(ID_CTX_PLAY, enter(s::CTX_PLAY_FROM_HERE))),
-        Item::Album(_) | Item::Playlist(_) => {
-            first.push(Entry::Plain(ID_CTX_OPEN, enter(s::CTX_OPEN)));
-            first.push(Entry::Plain(ID_CTX_PLAY, s::CTX_PLAY.to_owned()));
+        Item::Track { .. } => first.push(MenuEntry::Plain(ID_CTX_PLAY, enter(s::CTX_PLAY_FROM_HERE))),
+        Item::Album(_) | Item::Playlist(_) | Item::Mix(_) | Item::Artist(_) => {
+            first.push(MenuEntry::Plain(ID_CTX_OPEN, enter(s::CTX_OPEN)));
+            first.push(MenuEntry::Plain(ID_CTX_PLAY, s::CTX_PLAY.to_owned()));
         }
-        Item::Artist(_) => {
-            first.push(Entry::Plain(ID_CTX_OPEN, enter(s::CTX_OPEN_ARTIST)));
-            first.push(Entry::Plain(ID_CTX_PLAY, s::CTX_PLAY.to_owned()));
-        }
+        Item::Link(_) => first.push(MenuEntry::Plain(ID_CTX_OPEN, enter(s::CTX_OPEN))),
         Item::Queued { .. } => {
-            first.push(Entry::Plain(ID_CTX_PLAY, enter(s::CTX_PLAY)));
-            first.push(Entry::Plain(ID_CTX_REMOVE_QUEUED, wx_utils::menu_label(s::CTX_REMOVE_FROM_QUEUE, "Delete")));
+            first.push(MenuEntry::Plain(ID_CTX_PLAY, enter(s::CTX_PLAY)));
+            first.push(MenuEntry::Plain(ID_CTX_REMOVE_QUEUED, wx_utils::menu_label(s::CTX_REMOVE_FROM_QUEUE, "Delete")));
         }
     }
-    if !matches!(item, Item::Queued { .. }) {
-        first.push(Entry::Action(Action::PlayNext));
-        first.push(Entry::Action(Action::AddToQueue));
+    if !matches!(item, Item::Queued { .. } | Item::Link(_)) {
+        first.push(MenuEntry::Action(Action::PlayNext));
+        first.push(MenuEntry::Action(Action::AddToQueue));
     }
 
     let mut second = Vec::new();
     if let Some(fav) = item.favorite() {
-        second.push(Entry::Action(if st.favorites.contains(&fav) {
+        second.push(MenuEntry::Action(if st.favorites.contains(&fav) {
             Action::RemoveFromCollection
         } else {
             Action::AddToCollection
         }));
     }
-    second.push(Entry::Action(Action::AddToPlaylist));
+    if item.source().is_some() {
+        second.push(MenuEntry::Action(Action::AddToPlaylist));
+    }
     if !on_queue && own_playlist_shown(&st).is_some() && item.track().is_some() {
-        second.push(Entry::Plain(ID_CTX_REMOVE_LISTED, wx_utils::menu_label(s::CTX_REMOVE_FROM_PLAYLIST, "Delete")));
+        second.push(MenuEntry::Plain(ID_CTX_REMOVE_LISTED, wx_utils::menu_label(s::CTX_REMOVE_FROM_PLAYLIST, "Delete")));
     }
 
     let mut third = Vec::new();
     if item.album().is_some() {
-        third.push(Entry::Action(Action::GoToAlbum));
+        third.push(MenuEntry::Action(Action::GoToAlbum));
     }
     let artists = item.artists();
     match artists.len() {
         0 => {}
-        1 => third.push(Entry::Action(Action::GoToArtist)),
-        _ => third.push(Entry::Artists(artists.clone())),
+        1 => third.push(MenuEntry::Action(Action::GoToArtist)),
+        _ => third.push(MenuEntry::Artists(artists.clone())),
+    }
+    if item.radio_seed().is_some() {
+        third.push(MenuEntry::Action(Action::Radio));
     }
     st.menu_artists = artists;
 
@@ -260,13 +307,13 @@ pub(super) fn show_menu(ui: &Ui, state: &Rc<RefCell<State>>, on_queue: bool) {
         separate = true;
         for entry in group {
             match entry {
-                Entry::Action(a) => {
+                MenuEntry::Action(a) => {
                     menu.append(action_id(a), &action_label(&st.keymap, a, st.queue.repeat), a.help(), ItemKind::Normal);
                 }
-                Entry::Plain(id, label) => {
+                MenuEntry::Plain(id, label) => {
                     menu.append(id, &label, "", ItemKind::Normal);
                 }
-                Entry::Artists(list) => {
+                MenuEntry::Artists(list) => {
                     menu.append_submenu(artist_menu(&list), s::CTX_ARTISTS, Action::GoToArtist.help());
                 }
             }
@@ -306,10 +353,11 @@ pub(super) fn menu_command(ui: &Ui, state: &Rc<RefCell<State>>, id: i32) -> bool
                 None => {}
             }
         }
+        ID_CTX_OPEN if super::open_section(ui, state) => {}
         ID_CTX_OPEN => {
             let item = focused_item(ui, &state.borrow());
-            if let Some(c) = item.and_then(|i| i.container()) {
-                open_container(ui, state, c);
+            if let Some(item) = item {
+                open_item(ui, state, &item);
             }
         }
         ID_CTX_REMOVE_QUEUED => {
@@ -329,11 +377,43 @@ pub(super) fn menu_command(ui: &Ui, state: &Rc<RefCell<State>>, id: i32) -> bool
     true
 }
 
-/// Opens an album, artist or playlist into the results list.
-pub(super) fn open_container(ui: &Ui, state: &Rc<RefCell<State>>, container: Container) {
+/// Enter on an item that opens: a container, or a page link.
+pub(super) fn open_item(ui: &Ui, state: &Rc<RefCell<State>>, item: &Item) {
+    match item {
+        Item::Link(link) => {
+            open_page(ui, state, PageRef::Path(link.path.clone()), &s::opening_page(&link.title), false);
+        }
+        _ => {
+            if let Some(c) = item.container() {
+                open_container(ui, state, c);
+            }
+        }
+    }
+}
+
+/// Opens one of TIDAL's pages. `at_root`: in place of whatever is shown, over the
+/// collection, as Home and Explore do; otherwise on top, to come back to.
+pub(super) fn open_page(ui: &Ui, state: &Rc<RefCell<State>>, page: PageRef, opening: &str, at_root: bool) {
     let mut st = state.borrow_mut();
     let request = st.request_id();
     st.open_request = Some(request);
+    st.open_at_root = at_root;
+    st.send(Command::OpenPage { request, page });
+    drop(st);
+    say(ui, opening, None);
+}
+
+/// Opens an album, playlist or mix into the results list, or an artist's page.
+pub(super) fn open_container(ui: &Ui, state: &Rc<RefCell<State>>, container: Container) {
+    if let Container::Artist(artist) = container {
+        let opening = s::opening_page(&artist.name);
+        open_page(ui, state, PageRef::Artist(artist), &opening, false);
+        return;
+    }
+    let mut st = state.borrow_mut();
+    let request = st.request_id();
+    st.open_request = Some(request);
+    st.open_at_root = false;
     let text = s::opening(&container);
     st.send(Command::Open { request, container });
     drop(st);
@@ -394,6 +474,30 @@ fn shows_collection(st: &State, kind: CollectionKind) -> bool {
 pub(super) fn act(ui: &Ui, state: &Rc<RefCell<State>>, action: Action) -> bool {
     match action {
         Action::GoToCollection => go_to_collection(ui, state, false),
+        Action::GoToHome => open_page(ui, state, PageRef::Home, s::OPENING_HOME, true),
+        Action::GoToExplore => open_page(ui, state, PageRef::Path("pages/explore".into()), s::OPENING_EXPLORE, true),
+        Action::Radio => {
+            let mut st = state.borrow_mut();
+            let Some(item) = focused_item(ui, &st) else {
+                drop(st);
+                return nothing_selected(ui);
+            };
+            let Some(seed) = item.radio_seed() else {
+                drop(st);
+                say(ui, s::NO_RADIO, Some(Priority::High));
+                return true;
+            };
+            let name = match &seed {
+                RadioSeed::Track(t) => t.title.clone(),
+                RadioSeed::Artist(a) => a.name.clone(),
+            };
+            let request = st.request_id();
+            st.open_request = Some(request);
+            st.open_at_root = false;
+            st.send(Command::OpenRadio { request, seed });
+            drop(st);
+            say(ui, &s::opening_radio(&name), None);
+        }
         Action::RefreshCollection => go_to_collection(ui, state, true),
         Action::AddToCollection | Action::RemoveFromCollection => {
             let st = state.borrow();
@@ -404,8 +508,9 @@ pub(super) fn act(ui: &Ui, state: &Rc<RefCell<State>>, action: Action) -> bool {
             match item.favorite() {
                 Some(fav) => st.send(Command::SetFavorite { item: fav, on: action == Action::AddToCollection }),
                 None => {
+                    let owned = matches!(item, Item::Playlist(_));
                     drop(st);
-                    say(ui, s::OWN_PLAYLIST_IN_COLLECTION, Some(Priority::High));
+                    say(ui, if owned { s::OWN_PLAYLIST_IN_COLLECTION } else { s::NOT_COLLECTABLE }, Some(Priority::High));
                 }
             }
         }
@@ -415,8 +520,13 @@ pub(super) fn act(ui: &Ui, state: &Rc<RefCell<State>>, action: Action) -> bool {
                 drop(st);
                 return nothing_selected(ui);
             };
+            let Some(source) = item.source() else {
+                drop(st);
+                say(ui, s::CANT_QUEUE_PAGE, Some(Priority::High));
+                return true;
+            };
             // The list is asked for each time, so a playlist made elsewhere is in it.
-            st.pending_playlist_add = Some(item.source());
+            st.pending_playlist_add = Some(source);
             st.send(Command::ListOwnPlaylists);
             drop(st);
             say(ui, s::PLAYLIST_LOADING, None);
