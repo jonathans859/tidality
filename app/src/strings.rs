@@ -3,7 +3,7 @@
 //! English only for now. Labels use `&` for the Alt-key mnemonic; screen readers drop it
 //! from the name.
 
-use tidality_core::{
+use tidality_core::{FolderItem,
     AlbumItem, ArtistItem, AudioFormat, CollectionKind, Container, Entry, Failure, LoginKind, MixItem, NowPlaying,
     Page, PlayFailure, PlaylistItem, Quality, Repeat, SearchResults, Section, TrackItem, ExclusiveFailure, UpdateChannel,
     Finding, Inspection,
@@ -328,6 +328,13 @@ pub fn artist_row(a: &ArtistItem) -> String {
     a.name.clone()
 }
 
+/// A playlist folder's row: said as a folder, whatever the list holds.
+pub fn folder_row(f: &FolderItem) -> String {
+    format!("Folder: {} \u{2013} {}", f.name, count_of(f.count as usize, "item", "items"))
+}
+
+pub const FOLDER_EMPTY: &str = "This folder is empty.";
+
 pub fn playlist_row(p: &PlaylistItem) -> String {
     match p.track_count {
         Some(n) => format!("{} \u{2013} {}", p.title, count_of(n as usize, "track", "tracks")),
@@ -477,6 +484,20 @@ pub fn page_opened(p: &Page) -> String {
     format!("{}: {}.", page_title(p), count_of(p.sections.len(), "section", "sections"))
 }
 
+/// The row on an artist's page that opens the biography.
+pub const BIOGRAPHY_ROW: &str = "Biography";
+
+pub fn biography_title(artist: &str) -> String {
+    format!("{artist} \u{2013} Biography")
+}
+
+pub fn lyrics_title(track: &TrackItem) -> String {
+    format!("{} \u{2013} Lyrics", track.title)
+}
+
+pub const NO_LYRICS: &str = "TIDAL has no lyrics for this track.";
+pub const LYRICS_NEED_A_TRACK: &str = "Lyrics are for a track. Select one, or play one.";
+
 pub fn page_title(p: &Page) -> &str {
     if p.title.is_empty() { HOME_TITLE } else { &p.title }
 }
@@ -515,6 +536,7 @@ pub fn entry_row(e: &Entry, mixed: bool) -> String {
         Entry::Playlist(p) => ("Playlist", playlist_row(p)),
         Entry::Mix(m) => ("Mix", mix_row(m)),
         Entry::Page(l) => return l.title.clone(),
+        Entry::Folder(f) => return folder_row(f),
     };
     if mixed { format!("{kind}: {row}") } else { row }
 }
@@ -741,6 +763,7 @@ pub fn failure(f: &Failure) -> String {
         Failure::Session(d) => format!("The saved login couldn't be refreshed: {d}"),
         Failure::Search(d) => format!("Searching failed: {d}"),
         Failure::Open(d) => format!("The list couldn't be loaded: {d}"),
+        Failure::Lyrics(d) => format!("The lyrics couldn't be loaded: {d}"),
         Failure::OpenCollection { kind, reason } => {
             format!("{} couldn't be loaded: {reason}", collection_name(*kind))
         }

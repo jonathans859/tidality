@@ -92,6 +92,15 @@ pub struct PageLink {
     pub path: String,
 }
 
+/// A folder of the user's playlists.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FolderItem {
+    pub id: String,
+    pub name: String,
+    /// Playlists and folders in it.
+    pub count: u32,
+}
+
 /// One row of a section.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Entry {
@@ -101,6 +110,7 @@ pub enum Entry {
     Playlist(PlaylistItem),
     Mix(MixItem),
     Page(PageLink),
+    Folder(FolderItem),
 }
 
 /// One shelf of a page, such as "Custom mixes" or "EP & Singles".
@@ -118,6 +128,8 @@ pub struct Section {
 pub struct Page {
     pub title: String,
     pub sections: Vec<Section>,
+    /// An artist's biography as plain text, paragraphs on lines of their own.
+    pub bio: Option<String>,
 }
 
 /// Which page to open.
@@ -131,6 +143,8 @@ pub enum PageRef {
     /// New releases from the artists the user follows: TIDAL's activity feed. One
     /// section (none when there's nothing new), with no titles: the UI names it.
     Releases,
+    /// One of the user's playlist folders: one section of what's in it, none when empty.
+    Folder(FolderItem),
 }
 
 /// What a radio starts from.
@@ -173,7 +187,8 @@ pub enum Listing {
     Tracks(Vec<TrackItem>),
     Albums(Vec<AlbumItem>),
     Artists(Vec<ArtistItem>),
-    Playlists(Vec<PlaylistItem>),
+    /// The top of the user's playlists: folders first, then playlists.
+    Playlists { folders: Vec<FolderItem>, playlists: Vec<PlaylistItem> },
 }
 
 impl Listing {
@@ -182,7 +197,7 @@ impl Listing {
             Listing::Tracks(v) => v.len(),
             Listing::Albums(v) => v.len(),
             Listing::Artists(v) => v.len(),
-            Listing::Playlists(v) => v.len(),
+            Listing::Playlists { folders, playlists } => folders.len() + playlists.len(),
         }
     }
 

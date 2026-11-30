@@ -72,6 +72,8 @@ pub enum Command {
     OpenPage { request: u64, page: PageRef },
     /// Lists the tracks of a track's or artist's radio. Answered by [`Event::Opened`].
     OpenRadio { request: u64, seed: RadioSeed },
+    /// Reads a track's lyrics. Answered by [`Event::Lyrics`].
+    Lyrics(TrackItem),
     /// Opens what a tidal.com link points to: [`Event::Opened`] for an album, playlist or
     /// mix, [`Event::PageOpened`] for an artist, or for a track (a page holding it).
     OpenLink { request: u64, link: Link },
@@ -213,6 +215,7 @@ pub enum Failure {
     Session(String),
     Search(String),
     Open(String),
+    Lyrics(String),
     /// A part of the collection couldn't be listed.
     OpenCollection { kind: CollectionKind, reason: String },
     /// Changing the collection or a playlist failed.
@@ -251,6 +254,8 @@ pub enum Event {
     /// playlist.
     Opened { request: u64, container: Container, tracks: Vec<TrackItem>, positions: Vec<usize> },
     PageOpened { request: u64, page: Page },
+    /// `lyrics` is `None` when TIDAL has none for `track`.
+    Lyrics { track: TrackItem, lyrics: Option<String> },
     CollectionOpened { request: u64, kind: CollectionKind, listing: Listing },
     FavoriteSet { item: Favorite, on: bool },
     OwnPlaylists(Vec<PlaylistItem>),
@@ -649,6 +654,22 @@ impl Core {
                     }
                 });
             }
+            Command::Lyrics(track) => {
+                let Some(session) = self.session.clone() else { return };
+                let shared = self.shared.clone();
+                tokio::spawn(async move {
+                    let result = async {
+                        let s = fresh(&shared, &session).await?;
+                        let _permit = shared.throttle.acquire().await;
+                        s.lyrics(track.id).await.map_err(|e| e.to_string())
+                    }
+                    .await;
+                    match result {
+                        Ok(lyrics) => shared.emit(Event::Lyrics { track, lyrics }),
+                        Err(e) => shared.fail(Failure::Lyrics(e)),
+                    }
+                });
+            }
             Command::OpenRadio { request, seed } => {
                 let Some(session) = self.session.clone() else { return };
                 let shared = self.shared.clone();
@@ -690,6 +711,7 @@ impl Core {
                                 page: Page {
                                     title: track.title.clone(),
                                     sections: vec![Section { title: String::new(), entries: vec![Entry::Track(track)], more: None }],
+                                    bio: None,
                                 },
                             },
                         })

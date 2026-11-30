@@ -43,6 +43,15 @@ impl Session {
                 Ok(page)
             }
             PageRef::Releases => self.releases().await,
+            PageRef::Folder(folder) => {
+                let entries = self.playlist_folder(&folder.id).await?;
+                let sections = if entries.is_empty() {
+                    Vec::new()
+                } else {
+                    vec![Section { title: folder.name.clone(), entries, more: None }]
+                };
+                Ok(Page { title: folder.name.clone(), sections, bio: None })
+            }
         }
     }
 
@@ -65,7 +74,7 @@ impl Session {
         } else {
             vec![Section { title: String::new(), entries, more: None }]
         };
-        Ok(Page { title: String::new(), sections })
+        Ok(Page { title: String::new(), sections, bio: None })
     }
 
     async fn home(&self) -> Result<Page, TidalError> {
@@ -87,7 +96,7 @@ impl Session {
                 sections.push(Section { title, entries, more: None });
             }
         }
-        Ok(Page { title: String::new(), sections })
+        Ok(Page { title: String::new(), sections, bio: None })
     }
 
     async fn page_at(&self, path: &str) -> Result<Page, TidalError> {
@@ -95,7 +104,11 @@ impl Session {
         let page = self.client.get_page(slug).await?;
         let me = self.user_id();
         let mut sections = Vec::new();
+        let mut bio = None;
         for module in page.rows.iter().flat_map(|r| &r.modules) {
+            if module.page_type == "ARTIST_HEADER" {
+                bio = module.extra.get("bio").and_then(|b| b["text"].as_str()).map(plain_bio).filter(|b| !b.is_empty());
+            }
             let paged = module.paged_list.as_ref();
             let items = module.items.as_ref().or_else(|| paged.and_then(|l| l.items.as_ref()));
             let Some(items) = items else { continue };
@@ -126,7 +139,7 @@ impl Session {
                 .map(|path| PageLink { title: String::new(), path });
             sections.push(Section { title: module.title.clone().unwrap_or_default(), entries, more });
         }
-        Ok(Page { title: page.title, sections })
+        Ok(Page { title: page.title, sections, bio })
     }
 
     /// The mix a radio plays: TIDAL's track or artist mix.
@@ -250,7 +263,7 @@ fn artist_of(v: &Value) -> Option<ArtistItem> {
     Some(ArtistItem { id: number(v, "id")?, name: text(v, "name")? })
 }
 
-fn playlist_of(v: &Value, me: Option<u64>) -> Option<PlaylistItem> {
+pub(crate) fn playlist_of(v: &Value, me: Option<u64>) -> Option<PlaylistItem> {
     let creator = v.pointer("/creator/id").and_then(Value::as_u64);
     Some(PlaylistItem {
         uuid: text(v, "uuid")?,
@@ -270,8 +283,40 @@ fn mix_of(v: &Value) -> Option<MixItem> {
     Some(MixItem { id: text(v, "id")?, title, subtitle })
 }
 
+/// A biography as TIDAL writes it, with `<br/>` for line breaks and
+/// `[wimpLink artistId="1"]Name[/wimpLink]` around names, as plain text.
+fn plain_bio(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find('[') {
+        out.push_str(&rest[..at]);
+        let tag = &rest[at..];
+        let is_link = tag.starts_with("[wimpLink") || tag.starts_with("[/wimpLink");
+        match tag.find(']') {
+            Some(end) if is_link => rest = &tag[end + 1..],
+            _ => {
+                out.push('[');
+                rest = &tag[1..];
+            }
+        }
+    }
+    out.push_str(rest);
+    let out = out.replace("<br/>", "\n").replace("<br />", "\n").replace("<br>", "\n");
+    out.trim().to_owned()
+}
+
 fn link_of(v: &Value) -> Option<PageLink> {
     Some(PageLink { title: text(v, "title")?, path: text(v, "apiPath")? })
+}
+
+#[cfg(test)]
+mod bio_tests {
+    #[test]
+    fn plain_bio_drops_links_and_breaks_lines() {
+        let text = r#"Formed in [wimpLink artistId="1"]Las Vegas[/wimpLink], [x] they rose.<br/><br/>Then more."#;
+        assert_eq!(super::plain_bio(text), "Formed in Las Vegas, [x] they rose.\n\nThen more.");
+        assert_eq!(super::plain_bio("  <br/>"), "");
+    }
 }
 
 #[cfg(test)]

@@ -10,7 +10,7 @@ use tidlers::TidalError;
 use tidlers::client::models::ResourceType;
 use tidlers::client::models::playlist::PlaylistMedia;
 
-use crate::catalog::{self, AlbumItem, ArtistItem, CollectionKind, Favorite, Listing, PlaylistItem};
+use crate::catalog::{self, AlbumItem, ArtistItem, CollectionKind, Entry, Favorite, FolderItem, Listing, PlaylistItem};
 use crate::session::{Session, track_item};
 
 /// Most items one collection list loads. Beyond it the list is cut off, not paged.
@@ -19,6 +19,8 @@ const MAX_COLLECTION: u32 = 2000;
 const PAGE: u32 = 100;
 /// The v2 collection's page for artists.
 const ARTIST_PAGE: u32 = 50;
+/// The v2 playlist folders' page.
+const FOLDER_PAGE: u32 = 50;
 
 impl Session {
     pub async fn collection(&self, kind: CollectionKind) -> Result<Listing, TidalError> {
@@ -26,8 +28,50 @@ impl Session {
             CollectionKind::Tracks => Listing::Tracks(self.favorite_tracks().await?),
             CollectionKind::Albums => Listing::Albums(self.favorite_albums().await?),
             CollectionKind::Artists => Listing::Artists(self.favorite_artists().await?),
-            CollectionKind::Playlists => Listing::Playlists(self.collection_playlists().await?),
+            CollectionKind::Playlists => match self.playlist_folder("root").await {
+                Ok(entries) => {
+                    let (mut folders, mut playlists) = (Vec::new(), Vec::new());
+                    for entry in entries {
+                        match entry {
+                            Entry::Folder(f) => folders.push(f),
+                            Entry::Playlist(p) => playlists.push(p),
+                            _ => {}
+                        }
+                    }
+                    Listing::Playlists { folders, playlists }
+                }
+                // The folder view is v2; the flat list still works without it.
+                Err(e) => {
+                    tracing::warn!("playlist folders: {e}; listing playlists without them");
+                    Listing::Playlists { folders: Vec::new(), playlists: self.collection_playlists().await? }
+                }
+            },
         })
+    }
+
+    /// What's in one of the user's playlist folders (`root` for the top): folders and
+    /// playlists, their own and the ones they added, in TIDAL's order (newest first).
+    pub(crate) async fn playlist_folder(&self, id: &str) -> Result<Vec<Entry>, TidalError> {
+        let me = self.user_id();
+        let mut out = Vec::new();
+        let mut cursor: Option<String> = None;
+        loop {
+            let mut params = vec![
+                ("folderId", id.to_owned()),
+                ("limit", FOLDER_PAGE.to_string()),
+                ("order", "DATE".to_owned()),
+                ("orderDirection", "DESC".to_owned()),
+            ];
+            if let Some(c) = &cursor {
+                params.push(("cursor", c.clone()));
+            }
+            let page = self.client.get_any_json("/my-collection/playlists/folders", true, &params).await?;
+            out.extend(page["items"].as_array().into_iter().flatten().filter_map(|item| folder_entry(item, me)));
+            cursor = page["cursor"].as_str().filter(|c| !c.is_empty()).map(str::to_owned);
+            if cursor.is_none() || out.len() as u32 >= MAX_COLLECTION {
+                return Ok(out);
+            }
+        }
     }
 
     async fn favorite_tracks(&self) -> Result<Vec<catalog::TrackItem>, TidalError> {
@@ -210,6 +254,20 @@ fn openapi_playlists(page: &Value, owned: &HashSet<String>) -> Vec<PlaylistItem>
 }
 
 /// The cursor in `links.next` (`...&page[cursor]=abc`), if there is a next page.
+/// One item of a playlist folder listing: `{"itemType": "FOLDER" | "PLAYLIST", "data": {..}}`.
+fn folder_entry(item: &Value, me: Option<u64>) -> Option<Entry> {
+    let data = &item["data"];
+    match item["itemType"].as_str()? {
+        "FOLDER" => Some(Entry::Folder(FolderItem {
+            id: data["id"].as_str()?.to_owned(),
+            name: data["name"].as_str()?.to_owned(),
+            count: data["totalNumberOfItems"].as_u64().and_then(|n| u32::try_from(n).ok()).unwrap_or(0),
+        })),
+        "PLAYLIST" => crate::discover::playlist_of(data, me).map(Entry::Playlist),
+        _ => None,
+    }
+}
+
 fn next_cursor(page: &Value) -> Option<String> {
     let next = page["links"]["next"].as_str()?;
     let query = next.split_once('?')?.1;

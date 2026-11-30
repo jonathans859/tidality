@@ -4,6 +4,24 @@ use crate::{
 };
 
 impl TidalClient {
+    /// A GET of any v1 (or, with `v2`, v2) endpoint as JSON, with the country code and
+    /// `params`: for endpoints this crate has no call or model for. (Tidality's addition.)
+    pub async fn get_any_json(
+        &self,
+        path: impl Into<String>,
+        v2: bool,
+        params: &[(&str, String)],
+    ) -> Result<serde_json::Value, TidalError> {
+        let mut request = self.request(reqwest::Method::GET, path).with_country_code();
+        for (key, value) in params {
+            request = request.with_param(*key, value.clone());
+        }
+        if v2 {
+            request = request.with_base_url(crate::urls::API_V2_LOCATION);
+        }
+        request.send().await
+    }
+
     /// Retrieves a page by its slug
     pub async fn get_page(&self, slug: impl Into<String>) -> Result<PageResponse, TidalError> {
         self.request(reqwest::Method::GET, format!("/pages/{}", slug.into()))

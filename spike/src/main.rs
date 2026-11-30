@@ -25,6 +25,8 @@ tidality-spike <command>
   login-pkce-start             PKCE login, step 1: prints the login URL.
   login-pkce-finish <url>      PKCE login, step 2: paste the URL the browser ended on.
   whoami [--session S]         Refresh the token, show user and subscription.
+  get <path> [--v2|--open] [k=v ...]  GET an API path (v1 or v2 with the country code, or
+                               OpenAPI) and print its JSON.
   search <query> [--session S]  List matching tracks with their tiers.
   collection [--session S]     Count the collection's tracks, albums, artists, playlists.
   page home|explore|releases|<api path>|artist <id> [--session S]
@@ -292,6 +294,9 @@ async fn main() -> Result<()> {
                     };
                     let page = session.page(&page).await?;
                     println!("{:?} in {:?}", page.title, started.elapsed());
+                    if let Some(bio) = &page.bio {
+                        println!("bio: {} chars, {} lines: {:?}", bio.len(), bio.lines().count(), bio.chars().take(150).collect::<String>());
+                    }
                     for section in &page.sections {
                         println!("{:?}: {} rows, more: {:?}", section.title, section.entries.len(), section.more.as_ref().map(|m| &m.path));
                         for e in section.entries.iter().take(3) {
@@ -302,6 +307,7 @@ async fn main() -> Result<()> {
                                 Entry::Playlist(p) => format!("playlist {} {} own={}", p.uuid, p.title, p.owned),
                                 Entry::Mix(m) => format!("mix {} {} / {:?}", m.id, m.title, m.subtitle),
                                 Entry::Page(l) => format!("page {} {}", l.path, l.title),
+                                Entry::Folder(f) => format!("folder {} {} ({} items)", f.id, f.name, f.count),
                             };
                             println!("  {row}");
                         }
@@ -349,12 +355,64 @@ async fn main() -> Result<()> {
                     Listing::Tracks(v) => v.iter().take(2).map(|t| format!("{} (album {:?})", t.title, t.album_id)).collect(),
                     Listing::Albums(v) => v.iter().take(2).map(|a| format!("{} by {:?}", a.title, a.artists.iter().map(|x| (x.id, &x.name)).collect::<Vec<_>>())).collect(),
                     Listing::Artists(v) => v.iter().take(2).map(|a| format!("{} ({})", a.name, a.id)).collect(),
-                    Listing::Playlists(v) => v.iter().take(3).map(|p| format!("{} ({:?} tracks, owned {})", p.title, p.track_count, p.owned)).collect(),
+                    Listing::Playlists { folders, playlists: v } => folders.iter().map(|f| format!("folder {} ({} items)", f.name, f.count)).chain(v.iter().take(3).map(|p| format!("{} ({:?} tracks, owned {})", p.title, p.track_count, p.owned))).collect(),
                 };
                 println!("{kind:?}: {} in {:?}; {first:?}", listing.len(), started.elapsed());
             }
             let own = session.own_playlists().await?;
             println!("own playlists: {}", own.len());
+        }
+        "get" => {
+            let path = args.get(1).ok_or_else(|| anyhow!("missing path"))?;
+            let v2 = args.iter().any(|a| a == "--v2");
+            let params: Vec<(&str, String)> = args[2..].iter().filter_map(|a| a.split_once('=')).map(|(k, v)| (k, v.to_owned())).collect();
+            let session = open_session(&args).await?;
+            let json = if args.iter().any(|a| a == "--open") {
+                let params: Vec<(&str, &str)> = params.iter().map(|(k, v)| (*k, v.as_str())).collect();
+                session.get_openapi_json(path, &params).await?
+            } else {
+                session.get_json(path, v2, &params).await?
+            };
+            println!("{}", serde_json::to_string_pretty(&json)?);
+        }
+        "lyrics" => {
+            let session = open_session(&args).await?;
+            let id: u64 = args.get(1).context("lyrics <track id>")?.parse()?;
+            match session.lyrics(id).await? {
+                Some(text) => println!("{} lines:
+{}", text.lines().count(), text.lines().take(6).collect::<Vec<_>>().join("
+")),
+                None => println!("no lyrics"),
+            }
+        }
+        "folder-test" => {
+            // Writes to the account: two empty folders, one inside the other, read and removed again.
+            use tidality_core::{CollectionKind, Entry, FolderItem, Listing, PageRef};
+            let session = open_session(&args).await?;
+            let outer = session.test_create_folder("Tidality test", None).await?;
+            let inner = session.test_create_folder("Inner", Some(&outer)).await;
+            let run = async {
+                let inner = inner?;
+                if let Listing::Playlists { folders, playlists } = session.collection(CollectionKind::Playlists).await? {
+                    println!("top: folders {:?}, {} playlists", folders, playlists.len());
+                }
+                let page = session.page(&PageRef::Folder(FolderItem { id: outer.clone(), name: "Tidality test".into(), count: 1 })).await?;
+                for section in &page.sections {
+                    for e in &section.entries {
+                        if let Entry::Folder(f) = e { println!("inside {:?}: folder {:?}", section.title, f) } else { println!("inside: {e:?}") }
+                    }
+                }
+                let empty = session.page(&PageRef::Folder(FolderItem { id: inner.clone(), name: "Inner".into(), count: 0 })).await?;
+                println!("inner page sections: {}", empty.sections.len());
+                session.test_remove_folder(&inner).await?;
+                anyhow::Ok(())
+            }
+            .await;
+            session.test_remove_folder(&outer).await?;
+            if let Listing::Playlists { folders, .. } = session.collection(CollectionKind::Playlists).await? {
+                println!("after removing: folders {folders:?}");
+            }
+            run?;
         }
         "whoami" => {
             let session = open_session(&args).await?;

@@ -7,6 +7,7 @@ use std::rc::Rc;
 
 use live_region::Priority;
 use tidality_core::{
+    FolderItem,
     AlbumItem, ArtistItem, CollectionKind, Command, Container, Entry, Favorite, Listing, MixItem, PageLink, PageRef,
     PlaylistItem, RadioSeed, TrackItem, TrackSource,
 };
@@ -89,6 +90,8 @@ pub(super) enum Item {
     Mix(MixItem),
     /// Another of TIDAL's pages: a genre, or a section's "Show all".
     Link(PageLink),
+    /// One of the user's playlist folders.
+    Folder(FolderItem),
     /// A queue entry.
     Queued { entry: u64, track: TrackItem },
 }
@@ -108,7 +111,7 @@ impl Item {
             Item::Album(a) => Some(Favorite::Album(a.id)),
             Item::Artist(a) => Some(Favorite::Artist(a.id)),
             Item::Playlist(p) if !p.owned => Some(Favorite::Playlist(p.uuid.clone())),
-            Item::Playlist(_) | Item::Mix(_) | Item::Link(_) => None,
+            Item::Playlist(_) | Item::Mix(_) | Item::Link(_) | Item::Folder(_) => None,
             _ => self.track().map(|t| Favorite::Track(t.id)),
         }
     }
@@ -164,7 +167,10 @@ pub(super) fn listed_item(ui: &Ui, st: &State) -> Option<Item> {
             Listing::Tracks(t) => track(t),
             Listing::Albums(a) => a.get(index).cloned().map(Item::Album),
             Listing::Artists(a) => a.get(index).cloned().map(Item::Artist),
-            Listing::Playlists(p) => p.get(index).cloned().map(Item::Playlist),
+            Listing::Playlists { folders, playlists } => match folders.get(index) {
+                Some(f) => Some(Item::Folder(f.clone())),
+                None => playlists.get(index - folders.len()).cloned().map(Item::Playlist),
+            },
         },
         Screen::Page { .. } => None,
         Screen::Section { title, entries, more } => {
@@ -190,6 +196,7 @@ pub(super) fn listed_item(ui: &Ui, st: &State) -> Option<Item> {
                 Entry::Playlist(p) => Item::Playlist(p.clone()),
                 Entry::Mix(m) => Item::Mix(m.clone()),
                 Entry::Page(l) => Item::Link(l.clone()),
+                Entry::Folder(f) => Item::Folder(f.clone()),
             })
         }
         Screen::Search => {
@@ -263,13 +270,13 @@ pub(super) fn show_menu(ui: &Ui, state: &Rc<RefCell<State>>, on_queue: bool) {
             first.push(MenuEntry::Plain(ID_CTX_OPEN, enter(s::CTX_OPEN)));
             first.push(MenuEntry::Plain(ID_CTX_PLAY, s::CTX_PLAY.to_owned()));
         }
-        Item::Link(_) => first.push(MenuEntry::Plain(ID_CTX_OPEN, enter(s::CTX_OPEN))),
+        Item::Link(_) | Item::Folder(_) => first.push(MenuEntry::Plain(ID_CTX_OPEN, enter(s::CTX_OPEN))),
         Item::Queued { .. } => {
             first.push(MenuEntry::Plain(ID_CTX_PLAY, enter(s::CTX_PLAY)));
             first.push(MenuEntry::Plain(ID_CTX_REMOVE_QUEUED, wx_utils::menu_label(s::CTX_REMOVE_FROM_QUEUE, "Delete")));
         }
     }
-    if !matches!(item, Item::Queued { .. } | Item::Link(_)) {
+    if !matches!(item, Item::Queued { .. } | Item::Link(_) | Item::Folder(_)) {
         first.push(MenuEntry::Action(Action::PlayNext));
         first.push(MenuEntry::Action(Action::AddToQueue));
     }
@@ -301,6 +308,9 @@ pub(super) fn show_menu(ui: &Ui, state: &Rc<RefCell<State>>, on_queue: bool) {
     }
     if item.radio_seed().is_some() {
         third.push(MenuEntry::Action(Action::Radio));
+    }
+    if item.track().is_some() {
+        third.push(MenuEntry::Action(Action::Lyrics));
     }
     st.menu_artists = artists;
 
@@ -391,6 +401,11 @@ pub(super) fn open_item(ui: &Ui, state: &Rc<RefCell<State>>, item: &Item) {
     match item {
         Item::Link(link) => {
             open_page(ui, state, PageRef::Path(link.path.clone()), &s::opening_page(&link.title), false);
+        }
+        Item::Folder(folder) => {
+            open_page(ui, state, PageRef::Folder(folder.clone()), &s::opening_page(&folder.name), false);
+            // Said when it turns out empty; the title comes with the page.
+            state.borrow_mut().open_names = Some(("", s::FOLDER_EMPTY));
         }
         _ => {
             if let Some(c) = item.container() {
@@ -512,6 +527,16 @@ pub(super) fn act(ui: &Ui, state: &Rc<RefCell<State>>, action: Action) -> bool {
             st.send(Command::OpenRadio { request, seed });
             drop(st);
             say(ui, &s::opening_radio(&name), None);
+        }
+        Action::Lyrics => {
+            let st = state.borrow();
+            match focused_item(ui, &st).as_ref().and_then(Item::track) {
+                Some(track) => st.send(Command::Lyrics(track.clone())),
+                None => {
+                    drop(st);
+                    say(ui, s::LYRICS_NEED_A_TRACK, Some(Priority::High));
+                }
+            }
         }
         Action::RefreshCollection => go_to_collection(ui, state, true),
         Action::AddToCollection | Action::RemoveFromCollection => {
@@ -681,7 +706,7 @@ pub(super) fn favorite_set(ui: &Ui, state: &Rc<RefCell<State>>, item: Favorite, 
                 (Listing::Tracks(v), Favorite::Track(id)) => v.retain(|t| t.id != *id),
                 (Listing::Albums(v), Favorite::Album(id)) => v.retain(|a| a.id != *id),
                 (Listing::Artists(v), Favorite::Artist(id)) => v.retain(|a| a.id != *id),
-                (Listing::Playlists(v), Favorite::Playlist(id)) => v.retain(|p| p.uuid != *id),
+                (Listing::Playlists { playlists, .. }, Favorite::Playlist(id)) => playlists.retain(|p| p.uuid != *id),
                 _ => {}
             }
         }
@@ -706,7 +731,9 @@ pub(super) fn collection_opened(ui: &Ui, state: &Rc<RefCell<State>>, kind: Colle
         Listing::Tracks(v) => v.iter().map(|t| Favorite::Track(t.id)).collect(),
         Listing::Albums(v) => v.iter().map(|a| Favorite::Album(a.id)).collect(),
         Listing::Artists(v) => v.iter().map(|a| Favorite::Artist(a.id)).collect(),
-        Listing::Playlists(v) => v.iter().filter(|p| !p.owned).map(|p| Favorite::Playlist(p.uuid.clone())).collect(),
+        Listing::Playlists { playlists, .. } => {
+            playlists.iter().filter(|p| !p.owned).map(|p| Favorite::Playlist(p.uuid.clone())).collect()
+        }
     };
     st.favorites.extend(known);
     let summary = s::collection_opened(kind, listing.len());

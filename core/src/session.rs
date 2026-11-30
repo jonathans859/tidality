@@ -187,6 +187,41 @@ impl Session {
     }
 
     /// Subscription type and the highest sound quality it allows.
+    /// Any GET as JSON, for the spike's look at endpoints before they're used.
+    pub async fn get_json(&self, path: &str, v2: bool, params: &[(&str, String)]) -> Result<serde_json::Value, TidalError> {
+        self.client.get_any_json(path, v2, params).await
+    }
+
+    /// A track's lyrics as plain text; `None` when TIDAL has none.
+    pub async fn lyrics(&self, track: u64) -> Result<Option<String>, TidalError> {
+        match self.client.get_track_lyrics(track.to_string()).await {
+            Ok(found) => Ok(found
+                .lyrics
+                .filter(|l| !l.trim().is_empty())
+                .or_else(|| found.subtitles.as_deref().map(unsynced).filter(|l| !l.trim().is_empty()))
+                .map(|l| l.trim().to_owned())),
+            Err(TidalError::NotFound) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Makes an empty playlist folder at the top, for the spike's folder test. Returns its id.
+    #[doc(hidden)]
+    pub async fn test_create_folder(&self, name: &str, parent: Option<&str>) -> Result<String, TidalError> {
+        Ok(self.client.create_folder(name, parent.map(str::to_owned)).await?.data.id)
+    }
+
+    /// Removes a playlist folder made by [`Self::test_create_folder`].
+    #[doc(hidden)]
+    pub async fn test_remove_folder(&self, id: &str) -> Result<(), TidalError> {
+        self.client.remove_folder(id).await
+    }
+
+    /// Any OpenAPI v2 GET as JSON, likewise.
+    pub async fn get_openapi_json(&self, path: &str, params: &[(&str, &str)]) -> Result<serde_json::Value, TidalError> {
+        self.client.openapi_get_path(path, params).await
+    }
+
     pub async fn subscription(&self) -> Result<(String, String), TidalError> {
         let s = self.client.subscription().await?;
         Ok((s.subscription.subscription_type, s.highest_sound_quality))
@@ -453,4 +488,23 @@ fn json_manifest_string(m: &JsonTrackManifest) -> String {
         "urls": m.urls,
     })
     .to_string()
+}
+
+/// Synced lyrics (`[00:04.09] line`) without their times.
+fn unsynced(lrc: &str) -> String {
+    lrc.lines()
+        .map(|line| match line.strip_prefix('[').and_then(|l| l.split_once(']')) {
+            Some((time, text)) if time.contains(':') => text.trim_start(),
+            _ => line,
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[cfg(test)]
+mod lyrics_tests {
+    #[test]
+    fn unsynced_drops_times() {
+        assert_eq!(super::unsynced("[00:04.09] First\n[00:06.10] \n[01:02.00] Second"), "First\n\nSecond");
+    }
 }

@@ -16,7 +16,7 @@ mod session;
 mod settings;
 mod vault;
 
-pub use catalog::{
+pub use catalog::{FolderItem,
     AlbumItem, ArtistItem, CollectionKind, Container, Entry, Favorite, Listing, MixItem, Page, PageLink, PageRef,
     PlaylistItem, RadioSeed, SearchResults, Section, TrackItem,
 };

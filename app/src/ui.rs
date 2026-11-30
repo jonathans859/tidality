@@ -564,6 +564,7 @@ fn menu_bar(keymap: &Keymap) -> MenuBar {
     add(&view, Action::GoToAlbum, ItemKind::Normal);
     add(&view, Action::GoToArtist, ItemKind::Normal);
     add(&view, Action::Radio, ItemKind::Normal);
+    add(&view, Action::Lyrics, ItemKind::Normal);
 
 
     MenuBar::builder()
@@ -1493,6 +1494,7 @@ fn act(ui: &Ui, state: &Rc<RefCell<State>>, action: Action) {
         | Action::GoToExplore
         | Action::GoToReleases
         | Action::Radio
+        | Action::Lyrics
         | Action::RefreshCollection => {}
         // Handled in `player_view_action`.
         Action::PlayerView => {}
@@ -1780,7 +1782,7 @@ fn handle(ui: &Ui, state: &Rc<RefCell<State>>, event: CoreEvent) {
             if st.open_at_root {
                 st.stack.truncate(1);
             }
-            let (screen, summary) = if page.sections.len() == 1 {
+            let (screen, summary) = if page.sections.len() == 1 && page.bio.is_none() {
                 // One section: straight to its rows, under the page's name.
                 let section = page.sections.remove(0);
                 let title = if page.title.is_empty() { s::section_title(&section).to_owned() } else { page.title };
@@ -1797,6 +1799,10 @@ fn handle(ui: &Ui, state: &Rc<RefCell<State>>, event: CoreEvent) {
             ui.results.set_focus();
             say(ui, &summary, Some(Priority::Low));
         }
+        CoreEvent::Lyrics { track, lyrics } => match lyrics {
+            Some(text) => wx_utils::show_text(&ui.frame, &s::lyrics_title(&track), &text),
+            None => say(ui, s::NO_LYRICS, Some(Priority::Medium)),
+        },
         CoreEvent::CollectionOpened { kind, listing, .. } => items::collection_opened(ui, state, kind, listing),
         CoreEvent::FavoriteSet { item, on } => items::favorite_set(ui, state, item, on),
         CoreEvent::OwnPlaylists(playlists) => items::own_playlists(ui, state, playlists),
@@ -2129,7 +2135,8 @@ fn fill_list(ui: &Ui, st: &mut State) {
             }
         }
         Screen::Page { page } => {
-            let rows = page.sections.iter().map(s::section_row).collect();
+            let bio = page.bio.as_ref().map(|_| s::BIOGRAPHY_ROW.to_owned());
+            let rows = bio.into_iter().chain(page.sections.iter().map(s::section_row)).collect();
             (s::page_label(s::page_title(page)), rows, true)
         }
         Screen::Section { title, entries, more } => {
@@ -2155,7 +2162,9 @@ fn fill_list(ui: &Ui, st: &mut State) {
                         Listing::Tracks(v) => v.iter().map(|t| s::track_row(t, false)).collect(),
                         Listing::Albums(v) => v.iter().map(s::album_row).collect(),
                         Listing::Artists(v) => v.iter().map(s::artist_row).collect(),
-                        Listing::Playlists(v) => v.iter().map(s::playlist_row).collect(),
+                        Listing::Playlists { folders, playlists } => {
+                            folders.iter().map(s::folder_row).chain(playlists.iter().map(s::playlist_row)).collect()
+                        }
                     };
                     if rows.is_empty() {
                         (label, vec![s::collection_empty(kind).to_owned()], false)
@@ -2197,7 +2206,17 @@ fn activate(ui: &Ui, state: &Rc<RefCell<State>>) {
 fn open_section(ui: &Ui, state: &Rc<RefCell<State>>) -> bool {
     let mut st = state.borrow_mut();
     let Screen::Page { page } = &st.top().screen else { return false };
-    let Some(section) = ui.results.get_selection().and_then(|i| page.sections.get(i as usize)) else { return true };
+    let Some(mut row) = ui.results.get_selection().map(|i| i as usize) else { return true };
+    if let Some(bio) = &page.bio {
+        if row == 0 {
+            let (title, text) = (s::biography_title(s::page_title(page)), bio.clone());
+            drop(st);
+            wx_utils::show_text(&ui.frame, &title, &text);
+            return true;
+        }
+        row -= 1;
+    }
+    let Some(section) = page.sections.get(row) else { return true };
     let title = s::section_title(section).to_owned();
     let summary = s::section_opened(&title, section.entries.len());
     let screen = Screen::Section { title, entries: section.entries.clone(), more: section.more.clone() };
