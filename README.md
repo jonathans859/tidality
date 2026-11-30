@@ -61,6 +61,7 @@ The app is `target/release/tidality` (`.exe` on Windows). Not yet built or tried
 | F5 | Load the part of your collection shown again |
 | Ctrl+H | Home: TIDAL's page for you (mixes, recommendations, recently played) |
 | Ctrl+E | Explore: genres, moods, decades, new music |
+| Ctrl+N | New releases from the artists you follow |
 | Enter on a result | Play the list from this track on, or open an album, playlist, mix, artist page or section |
 | Shift+Enter on a result | Add it to the end of the queue (a whole album or playlist too) |
 | Ctrl+Enter on a result | Play it next |
@@ -100,6 +101,8 @@ Changes are saved to `shortcuts.json` beside the settings, as differences from t
 Tidality doesn't ask TIDAL whether every search result is in your collection, so a result offers *Add to my collection* until a collection list has shown it there. Adding something twice does no harm. Your own playlists are always in your collection. Adding to a playlist doesn't check for tracks already in it.
 
 **Home, Explore and artists.** Ctrl+H and Ctrl+E open TIDAL's pages over your collection, in place of whatever was shown; Backspace goes back to the collection. A page lists its sections, such as "Custom mixes" or "Albums you'll enjoy", with how many items each has; Enter opens one. A section that holds several kinds of item says the kind before each. A section TIDAL shows only part of ends in *Show all…*, which loads the whole list. Enter on an artist, or *Go to artist*, opens the artist's page: top tracks, albums, EPs and singles, playlists, appearances and similar artists. Videos aren't listed. Each page is loaded when you open it, with one request.
+
+**New releases.** Ctrl+N lists the new albums, EPs and singles of the artists you follow, newest first: TIDAL's own feed of updates, which also carries your monthly history mix when there's a new one. Enter opens an album.
 
 Home's sections have no *Show all…* yet: TIDAL serves those lists from an API the tidlers library doesn't reach.
 

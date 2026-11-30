@@ -27,7 +27,7 @@ tidality-spike <command>
   whoami [--session S]         Refresh the token, show user and subscription.
   search <query> [--session S]  List matching tracks with their tiers.
   collection [--session S]     Count the collection's tracks, albums, artists, playlists.
-  page home|explore|<api path>|artist <id> [--session S]
+  page home|explore|releases|<api path>|artist <id> [--session S]
                                List a page's sections and their first rows.
   radio track|artist <id> [--session S]
                                List the first tracks of a track's or artist's radio.
@@ -280,6 +280,7 @@ async fn main() -> Result<()> {
                 ("page", [what, more @ ..]) => {
                     let page = match (*what, more) {
                         ("home", _) => PageRef::Home,
+                        ("releases", _) => PageRef::Releases,
                         ("explore", _) => PageRef::Path("pages/explore".into()),
                         ("artist", [id, ..]) => PageRef::Artist(artist(id)?),
                         (path, _) => PageRef::Path(path.to_string()),

@@ -428,6 +428,9 @@ pub fn removed_from_playlist(p: &PlaylistItem) -> String {
 pub const HOME_TITLE: &str = "Home";
 pub const OPENING_HOME: &str = "Opening Home\u{2026}";
 pub const OPENING_EXPLORE: &str = "Opening Explore\u{2026}";
+pub const RELEASES_TITLE: &str = "New releases";
+pub const OPENING_RELEASES: &str = "Opening new releases\u{2026}";
+pub const NO_RELEASES: &str = "Nothing new from the artists you follow.";
 /// A section TIDAL gives no title.
 pub const UNTITLED_SECTION: &str = "More";
 pub const SHOW_ALL: &str = "Show all\u{2026}";

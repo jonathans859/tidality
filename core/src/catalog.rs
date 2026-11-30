@@ -128,6 +128,9 @@ pub enum PageRef {
     /// By API path, such as `pages/explore` or a [`PageLink`]'s.
     Path(String),
     Artist(ArtistItem),
+    /// New releases from the artists the user follows: TIDAL's activity feed. One
+    /// section (none when there's nothing new), with no titles: the UI names it.
+    Releases,
 }
 
 /// What a radio starts from.

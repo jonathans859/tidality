@@ -219,6 +219,8 @@ struct State {
     open_request: Option<u64>,
     /// What `open_request` brings replaces everything above the collection (Home, Explore).
     open_at_root: bool,
+    /// For a page TIDAL gives no names: its title, and what to say when it's empty.
+    open_names: Option<(&'static str, &'static str)>,
     /// A link given before the main view was up, to open once it is.
     pending_link: Option<Link>,
     now: Option<NowPlaying>,
@@ -319,6 +321,7 @@ fn build(config_dir: PathBuf, door: Option<doorbell::Door>, args: Vec<String>) {
         search_request: None,
         open_request: None,
         open_at_root: false,
+        open_names: None,
         pending_link: None,
         now: None,
         queue: QueueView { rows: Vec::new(), current: None, shuffle: false, repeat: Repeat::Off },
@@ -422,6 +425,7 @@ fn menu_bar(keymap: &Keymap) -> MenuBar {
     add(&view, Action::RefreshCollection, ItemKind::Normal);
     add(&view, Action::GoToHome, ItemKind::Normal);
     add(&view, Action::GoToExplore, ItemKind::Normal);
+    add(&view, Action::GoToReleases, ItemKind::Normal);
     view.append_separator();
     for kind in Kind::ALL {
         add(&view, kind.action(), ItemKind::Radio);
@@ -996,6 +1000,7 @@ fn act(ui: &Ui, state: &Rc<RefCell<State>>, action: Action) {
         | Action::GoToCollection
         | Action::GoToHome
         | Action::GoToExplore
+        | Action::GoToReleases
         | Action::Radio
         | Action::RefreshCollection => {}
     }
@@ -1213,10 +1218,16 @@ fn handle(ui: &Ui, state: &Rc<RefCell<State>>, event: CoreEvent) {
                 return;
             }
             st.open_request = None;
+            let names = st.open_names.take();
             if page.sections.is_empty() {
                 drop(st);
-                say(ui, s::EMPTY_PAGE, Some(Priority::Medium));
+                say(ui, names.map_or(s::EMPTY_PAGE, |n| n.1), Some(Priority::Medium));
                 return;
+            }
+            if page.title.is_empty()
+                && let Some((title, _)) = names
+            {
+                page.title = title.to_owned();
             }
             if st.open_at_root {
                 st.stack.truncate(1);
@@ -1555,8 +1566,7 @@ fn fill_list(ui: &Ui, st: &mut State) {
             (s::page_label(s::page_title(page)), rows, true)
         }
         Screen::Section { title, entries, more } => {
-            let first = std::mem::discriminant(&entries[0]);
-            let mixed = entries.iter().any(|e| std::mem::discriminant(e) != first);
+            let mixed = entries.windows(2).any(|w| std::mem::discriminant(&w[0]) != std::mem::discriminant(&w[1]));
             let mut rows: Vec<String> = entries.iter().map(|e| s::entry_row(e, mixed)).collect();
             if more.is_some() {
                 rows.push(s::SHOW_ALL.to_owned());

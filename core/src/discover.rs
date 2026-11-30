@@ -42,7 +42,30 @@ impl Session {
                 }
                 Ok(page)
             }
+            PageRef::Releases => self.releases().await,
         }
+    }
+
+    async fn releases(&self) -> Result<Page, TidalError> {
+        let feed = self.client.get_activity_feed_raw().await?;
+        // tidlers' own reading of it keeps one artist and drops the ids, so read JSON.
+        let entries = to_values(&feed.activities)
+            .iter()
+            .filter_map(|a| {
+                let a = a.get("followableActivity")?;
+                match a.get("activityType")?.as_str()? {
+                    "NEW_ALBUM_RELEASE" => album_of(a.get("album")?).map(Entry::Album),
+                    "NEW_HISTORY_MIX" => mix_of(a.get("historyMix")?).map(Entry::Mix),
+                    _ => None,
+                }
+            })
+            .collect::<Vec<_>>();
+        let sections = if entries.is_empty() {
+            Vec::new()
+        } else {
+            vec![Section { title: String::new(), entries, more: None }]
+        };
+        Ok(Page { title: String::new(), sections })
     }
 
     async fn home(&self) -> Result<Page, TidalError> {
@@ -242,6 +265,7 @@ fn mix_of(v: &Value) -> Option<MixItem> {
     let subtitle = text(v, "subTitle")
         .or_else(|| text(v, "subtitle"))
         .or_else(|| v.pointer("/subtitleTextInfo/text")?.as_str().map(str::to_owned))
+        .or_else(|| v.pointer("/subTitleTextInfo/text")?.as_str().map(str::to_owned))
         .filter(|s| !s.trim().is_empty());
     Some(MixItem { id: text(v, "id")?, title, subtitle })
 }

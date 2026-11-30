@@ -398,6 +398,7 @@ pub(super) fn open_page(ui: &Ui, state: &Rc<RefCell<State>>, page: PageRef, open
     let request = st.request_id();
     st.open_request = Some(request);
     st.open_at_root = at_root;
+    st.open_names = None;
     st.send(Command::OpenPage { request, page });
     drop(st);
     say(ui, opening, None);
@@ -476,6 +477,10 @@ pub(super) fn act(ui: &Ui, state: &Rc<RefCell<State>>, action: Action) -> bool {
         Action::GoToCollection => go_to_collection(ui, state, false),
         Action::GoToHome => open_page(ui, state, PageRef::Home, s::OPENING_HOME, true),
         Action::GoToExplore => open_page(ui, state, PageRef::Path("pages/explore".into()), s::OPENING_EXPLORE, true),
+        Action::GoToReleases => {
+            open_page(ui, state, PageRef::Releases, s::OPENING_RELEASES, true);
+            state.borrow_mut().open_names = Some((s::RELEASES_TITLE, s::NO_RELEASES));
+        }
         Action::Radio => {
             let mut st = state.borrow_mut();
             let Some(item) = focused_item(ui, &st) else {

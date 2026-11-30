@@ -55,6 +55,7 @@ pub enum Action {
     GoToArtist,
     GoToHome,
     GoToExplore,
+    GoToReleases,
     Radio,
 }
 
@@ -72,7 +73,7 @@ impl Scope {
 }
 
 impl Action {
-    pub const ALL: [Action; 34] = [
+    pub const ALL: [Action; 35] = [
         Action::PlayPause,
         Action::Stop,
         Action::Next,
@@ -106,6 +107,7 @@ impl Action {
         Action::GoToArtist,
         Action::GoToHome,
         Action::GoToExplore,
+        Action::GoToReleases,
         Action::Radio,
     ];
 
@@ -161,6 +163,7 @@ impl Action {
             Action::GoToArtist => "go_to_artist",
             Action::GoToHome => "go_to_home",
             Action::GoToExplore => "go_to_explore",
+            Action::GoToReleases => "go_to_releases",
             Action::Radio => "radio",
         }
     }
@@ -206,6 +209,7 @@ impl Action {
             Action::GoToArtist => "Go to art&ist",
             Action::GoToHome => "&Home",
             Action::GoToExplore => "E&xplore",
+            Action::GoToReleases => "New &releases",
             Action::Radio => "Ra&dio",
         }
     }
@@ -244,6 +248,7 @@ impl Action {
             Action::GoToArtist => "Open the page of the selected item's artist",
             Action::GoToHome => "TIDAL's home page for you: mixes, recommendations, recently played",
             Action::GoToExplore => "TIDAL's Explore page: genres, moods, decades, new music",
+            Action::GoToReleases => "New albums and singles from the artists you follow",
             Action::Radio => "A mix of tracks like the selected track or artist",
         }
     }
@@ -300,6 +305,7 @@ impl Action {
                 Action::GoToArtist => "Ctrl+Shift+R",
                 Action::GoToHome => "Ctrl+H",
                 Action::GoToExplore => "Ctrl+E",
+                Action::GoToReleases => "Ctrl+N",
                 Action::Radio => "Ctrl+Shift+M",
             },
             // Ctrl+Alt+Shift: NVDA and JAWS use Ctrl+Alt+arrows for tables.
@@ -511,7 +517,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("tidality-keymap-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let mut map = Keymap::default();
-        map.set_chord(0, Action::Next, KeyChord::parse("Ctrl+N"));
+        map.set_chord(0, Action::Next, KeyChord::parse("Ctrl+J"));
         map.set_chord(0, Action::Stop, None);
         map.set_chord(1, Action::Stop, KeyChord::parse("Ctrl+Alt+Shift+S"));
         map.save(&dir).unwrap();
@@ -519,14 +525,14 @@ mod tests {
         assert_eq!(problem, None);
         assert_eq!(loaded, map);
         assert_eq!(loaded.menu_shortcut(Action::Stop), "");
-        assert_eq!(loaded.menu_shortcut(Action::Next), "Ctrl+N");
+        assert_eq!(loaded.menu_shortcut(Action::Next), "Ctrl+J");
         let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
     fn setting_the_default_drops_the_override() {
         let mut map = Keymap::default();
-        map.set_chord(0, Action::Next, KeyChord::parse("Ctrl+N"));
+        map.set_chord(0, Action::Next, KeyChord::parse("Ctrl+J"));
         map.set_chord(0, Action::Next, Action::Next.default_chord(Scope::InApp));
         assert_eq!(map, Keymap::default());
     }
