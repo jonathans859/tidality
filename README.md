@@ -110,6 +110,7 @@ The login's tokens go into Windows' Credential Manager or the macOS keychain, un
 | Ctrl+Shift+A | Go to the selected track's album |
 | Ctrl+Shift+R | Go to the selected item's artist page (with several artists, a menu to choose) |
 | Ctrl+Shift+M | Radio: a mix of tracks like the selected track or artist |
+| Ctrl+Y | Lyrics of the selected track (in the player view, of the track playing) |
 | Delete on a result | In your collection, take it out; in one of your playlists, take the track out of it |
 | Applications key or Shift+F10 | The context menu of the selected result or queue track |
 
@@ -122,11 +123,15 @@ In the search field, the keys it edits with (Ctrl+Left, Shift+Right, Home…) st
 
 Changes are saved to `shortcuts.json` beside the settings, as differences from the defaults. Media keys (play/pause, next, previous, stop) work too, and Windows' media flyout shows the track.
 
-**The collection and context menus.** Tidality opens on your TIDAL collection, on the part you looked at last. A search puts its results over it, and Backspace goes back to it; so does Alt+Home, from anywhere. The *Show* box and Ctrl+1 to Ctrl+4 switch whichever of the two you're in. Each part of the collection is loaded when first shown and kept until it changes; F5 loads it again, for changes made in another app. The context menu of a result or queue track has what can be done with it: play or open it, play it next, queue it, add it to or take it out of your collection, add it to a playlist, take it out of the playlist you are in (your own playlists only), go to its album or artist, start a radio from it. The commands that are in the menus too work on the queue's selection while the queue has the focus, and on the results' otherwise.
+**The collection and context menus.** Tidality opens on your TIDAL collection, on the part you looked at last. A search puts its results over it, and Backspace goes back to it; so does Alt+Home, from anywhere. The *Show* box and Ctrl+1 to Ctrl+4 switch whichever of the two you're in. Each part of the collection is loaded when first shown and kept until it changes; F5 loads it again, for changes made in another app. The context menu of a result or queue track has what can be done with it: play or open it, play it next, queue it, add it to or take it out of your collection, add it to a playlist, take it out of the playlist you are in (your own playlists only), go to its album or artist, start a radio from it, read its lyrics. The commands that are in the menus too work on the queue's selection while the queue has the focus, and on the results' otherwise.
+
+**Playlist folders.** *Playlists* in your collection lists your folders first, as "Folder: Name – 3 items", then the playlists outside folders, newest first as TIDAL orders them. Enter on a folder opens it; Backspace goes back. Folders can't be made, renamed or filled from Tidality yet: use the TIDAL app for that.
+
+**Lyrics.** Ctrl+Y (*View, Lyrics*, or the context menu) opens the selected track's lyrics in a window of their own, where the arrow keys read them line by line and Escape closes it. In the player view it's the track playing, unless the queue has the focus. Where TIDAL only has lyrics timed for karaoke, the times are left out. A track TIDAL has none for says so.
 
 Tidality doesn't ask TIDAL whether every search result is in your collection, so a result offers *Add to my collection* until a collection list has shown it there. Adding something twice does no harm. Your own playlists are always in your collection. Adding to a playlist doesn't check for tracks already in it.
 
-**Home, Explore and artists.** Ctrl+H and Ctrl+E open TIDAL's pages over your collection, in place of whatever was shown; Backspace goes back to the collection. A page lists its sections, such as "Custom mixes" or "Albums you'll enjoy", with how many items each has; Enter opens one. A section that holds several kinds of item says the kind before each. A section TIDAL shows only part of ends in *Show all…*, which loads the whole list. Enter on an artist, or *Go to artist*, opens the artist's page: top tracks, albums, EPs and singles, playlists, appearances and similar artists. Videos aren't listed. Each page is loaded when you open it, with one request.
+**Home, Explore and artists.** Ctrl+H and Ctrl+E open TIDAL's pages over your collection, in place of whatever was shown; Backspace goes back to the collection. A page lists its sections, such as "Custom mixes" or "Albums you'll enjoy", with how many items each has; Enter opens one. A section that holds several kinds of item says the kind before each. A section TIDAL shows only part of ends in *Show all…*, which loads the whole list. Enter on an artist, or *Go to artist*, opens the artist's page. It starts with *Biography* when TIDAL has one, which opens it as text like the lyrics, then the top tracks, albums, EPs and singles, playlists, appearances, and *Fans Also Like*, artists like this one. Videos aren't listed. Each page is loaded when you open it, with one request.
 
 **New releases.** Ctrl+N lists the new albums, EPs and singles of the artists you follow, newest first: TIDAL's own feed of updates, which also carries your monthly history mix when there's a new one. Enter opens an album.
 
@@ -142,7 +147,7 @@ Home's sections have no *Show all…* yet: TIDAL serves those lists from an API 
 - *Show the queue with the search and results* and *Show the queue in the player view*: where the queue is, both by default. With the queue hidden where you are, Ctrl+U goes to the view that has it.
 - *Check for updates at startup* and *Update channel*: see *Downloading*.
 
-**The queue** sits between the results and *Now playing* (*Settings* can hide it there). Its current track starts with "Playing:", "Paused:" or "Stopped:". Rows change without being read out again; track changes are spoken. When the next track has the same sample rate and channels, it is lined up 20 seconds before the end and follows without a gap; otherwise there is a short break while the output reopens. The queue isn't kept when Tidality closes yet. *Queue, Clear the queue* empties it, except for a track that is playing.
+**The queue** sits between the results and *Now playing* (*Settings* can hide it there). Its current track starts with "Playing:", "Paused:" or "Stopped:". Rows change without being read out again; track changes are spoken. When the next track has the same sample rate and channels, it is lined up 20 seconds before the end and follows without a gap; otherwise there is a short break while the output reopens. The queue is kept when Tidality closes, in `queue.json` beside the settings: it comes back as it was, stopped, and Ctrl+P carries on with the current track where you left it (from the start when that was within 5 seconds of either end). *Queue, Clear the queue* empties it, except for a track that is playing.
 
 The *Now playing* field (Tab to it) has the track, album, the format as it arrives ("24-bit / 96 kHz FLAC") and where the sound goes, and for a lossless track, about 20 seconds in, a quality check (see below). Track changes, results and errors are spoken; nothing is spoken while a track just plays. *Player, Quality* picks the tier asked for first (Hi-Res by default); lower ones are tried when a tier can't be played. *Low* is HE-AAC, which Tidality can't decode yet, so nothing plays at that setting.
 
@@ -179,6 +184,8 @@ The binary is `target/release/tidality-spike`. Run it with no arguments for the 
 5. `tidality-spike page explore`, `page home`, `page artist <id>`, `radio track <id>` and `link "<tidal.com link>"` show what the discovery code reads, without changing anything.
 6. `tidality-spike inspect HI_RES_LOSSLESS <id> <id>…` runs the quality check on each track, silently, decoding only as far as it needs.
 7. `tidality-spike play <id> HI_RES_LOSSLESS --volume 0.2 --script "10:fwd=30,20:back=5,30:seek=120,40:stop"` plays the track with scripted seeks, reporting position, seek times and underruns.
+8. `tidality-spike lyrics <id>` prints a track's lyrics as the app shows them. `tidality-spike get <path> [--v2|--open] [key=value …]` prints what any API path returns, as JSON. Both only read.
+9. `folder-make <name>`, `folder-remove <id>` and `folder-test` **change your account**: they make an empty playlist folder (and remove it), for testing.
 
 The spike keeps the login, tokens included, as a plain file in the config folder. The app moves the tokens into the system credential store the first time it starts with that folder.
 
