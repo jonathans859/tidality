@@ -28,6 +28,7 @@ use tidality_core::{
 };
 use ship_shape::UpdaterConfig;
 use wx_utils::global_hotkeys::GlobalHotkeys;
+#[cfg(target_os = "windows")]
 use wxdragon::accessible::{AccObjectType, Accessible};
 use wxdragon::prelude::*;
 
@@ -58,6 +59,7 @@ const SEEK_LONG: f64 = 30.0;
 /// thread gets there.
 const SEEK_SETTLE: Duration = Duration::from_millis(1500);
 /// `EVENT_OBJECT_VALUECHANGE`.
+#[cfg(target_os = "windows")]
 const VALUE_CHANGE: u32 = 0x800E;
 const PAD: i32 = 6;
 /// How often the channel is drained.
@@ -666,10 +668,14 @@ fn seek_from_slider(ui: &Ui, state: &Rc<RefCell<State>>, step: f64) {
     st.send(Command::SeekTo(target));
     let before = ui.position.value();
     show_position(ui, &mut st, Some((target, total)), true);
-    // Moving the thumb raises the value change; at the same second it doesn't move.
+    // Moving the thumb raises the value change; at the same second it doesn't move. (wxDragon
+    // has no such call on macOS.)
+    #[cfg(target_os = "windows")]
     if ui.position.value() == before {
         Accessible::notify_event(VALUE_CHANGE, &ui.position, AccObjectType::Client, 0);
     }
+    #[cfg(not(target_os = "windows"))]
+    let _ = before;
 }
 
 /// Shows the player view, with the focus on Play/Pause.
