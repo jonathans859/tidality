@@ -6,6 +6,8 @@
 //! the system-wide hotkeys and the media keys answer through one channel that a timer
 //! drains.
 
+mod items;
+
 use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -17,8 +19,8 @@ use live_region::Priority;
 use quiet_list::{QuietList, Select};
 use souvlaki::{MediaControlEvent, SeekDirection};
 use tidality_core::{
-    Command, Container, Engine, Event as CoreEvent, EventSink, Failure, NowPlaying, Quality, QueueView, Repeat,
-    SearchResults, TrackItem,
+    ArtistItem, CollectionKind, Command, Container, Engine, Event as CoreEvent, EventSink, Failure, Favorite, Listing,
+    NowPlaying, Quality, QueueView, Repeat, SearchResults, TrackItem, TrackSource,
 };
 use wx_utils::global_hotkeys::GlobalHotkeys;
 use wxdragon::prelude::*;
@@ -118,7 +120,9 @@ enum Login {
 /// What the results list shows.
 enum Screen {
     Search,
-    Container { container: Container, tracks: Vec<TrackItem> },
+    /// `positions[i]`: where `tracks[i]` is in the container.
+    Container { container: Container, tracks: Vec<TrackItem>, positions: Vec<usize> },
+    Collection { kind: CollectionKind, listing: Listing },
 }
 
 struct Place {
@@ -187,6 +191,12 @@ struct State {
     quality: Quality,
     /// The login address, for Copy and Open.
     login_url: String,
+    /// What's known to be in the collection: what its lists showed, and changes since.
+    favorites: HashSet<Favorite>,
+    /// The artists offered by the last "Go to artist" menu.
+    menu_artists: Vec<ArtistItem>,
+    /// Waiting for the user's playlists, to ask which one these go into.
+    pending_playlist_add: Option<TrackSource>,
 }
 
 impl State {
@@ -262,6 +272,9 @@ fn build(config_dir: PathBuf) {
         volume: 0.5,
         quality: Quality::HiResLossless,
         login_url: String::new(),
+        favorites: HashSet::new(),
+        menu_artists: Vec::new(),
+        pending_playlist_add: None,
     }));
 
     bind(ui, &state);
@@ -352,12 +365,25 @@ fn menu_bar(keymap: &Keymap) -> MenuBar {
     view.append_separator();
     add(&view, Action::GoBack, ItemKind::Normal);
     add(&view, Action::GoToSearch, ItemKind::Normal);
+    view.append_separator();
+    add(&view, Action::GoToAlbum, ItemKind::Normal);
+    add(&view, Action::GoToArtist, ItemKind::Normal);
+
+    let collection = Menu::builder().build();
+    for a in [Action::ShowMyTracks, Action::ShowMyAlbums, Action::ShowMyArtists, Action::ShowMyPlaylists] {
+        add(&collection, a, ItemKind::Normal);
+    }
+    collection.append_separator();
+    for a in [Action::AddToCollection, Action::RemoveFromCollection, Action::AddToPlaylist] {
+        add(&collection, a, ItemKind::Normal);
+    }
 
     MenuBar::builder()
         .append(app, s::MENU_APP)
         .append(playback, s::MENU_PLAYBACK)
         .append(queue, s::MENU_QUEUE)
         .append(view, s::MENU_VIEW)
+        .append(collection, s::MENU_COLLECTION)
         .build()
 }
 
@@ -621,6 +647,7 @@ fn bind(ui: Ui, state: &Rc<RefCell<State>>) {
                     drop(st);
                     say(&ui, &s::quality_set(q), Some(Priority::Medium));
                 }
+                _ if items::menu_command(&ui, &state, id) => {}
                 _ => match action_of(id) {
                     Some(action) => act(&ui, &state, action),
                     None => event.skip(true),
@@ -769,6 +796,11 @@ fn bind(ui: Ui, state: &Rc<RefCell<State>>) {
                         go_back(&ui, &state);
                         return;
                     }
+                    Some(WXK_DELETE | WXK_NUMPAD_DELETE) => {
+                        key.event.skip(false);
+                        items::remove_listed(&ui, &state);
+                        return;
+                    }
                     _ => {}
                 }
             }
@@ -805,6 +837,21 @@ fn bind(ui: Ui, state: &Rc<RefCell<State>>) {
     }
     {
         let state = state.clone();
+        ui.queue.on_context_menu(move || items::show_menu(&ui, &state, true));
+    }
+    {
+        // A list box takes no context menu event of its own; it reaches the panel. The
+        // queue's does too (Windows sends one as the Menu key comes up), but the queue
+        // opens its own menu.
+        let state = state.clone();
+        ui.panel.on_context_menu(move |_| {
+            if ui.results.has_focus() {
+                items::show_menu(&ui, &state, false);
+            }
+        });
+    }
+    {
+        let state = state.clone();
         ui.queue.on_space(move || toggle_pause(&ui, &state));
     }
 }
@@ -817,7 +864,7 @@ fn play_selected_entry(ui: &Ui, state: &Rc<RefCell<State>>) {
 
 /// Carries out a command from the menu, a system-wide hotkey or a media key.
 fn act(ui: &Ui, state: &Rc<RefCell<State>>, action: Action) {
-    if state.borrow().view != View::Main {
+    if state.borrow().view != View::Main || items::act(ui, state, action) {
         return;
     }
     match action {
@@ -882,6 +929,16 @@ fn act(ui: &Ui, state: &Rc<RefCell<State>>, action: Action) {
             ui.search.set_focus();
             ui.search.select_all();
         }
+        // Handled in `items`.
+        Action::AddToCollection
+        | Action::RemoveFromCollection
+        | Action::AddToPlaylist
+        | Action::GoToAlbum
+        | Action::GoToArtist
+        | Action::ShowMyTracks
+        | Action::ShowMyAlbums
+        | Action::ShowMyArtists
+        | Action::ShowMyPlaylists => {}
     }
 }
 
@@ -1031,6 +1088,8 @@ fn handle(ui: &Ui, state: &Rc<RefCell<State>>, event: CoreEvent) {
             st.login = Login::Idle;
             st.results = None;
             st.stack.truncate(1);
+            st.favorites.clear();
+            st.pending_playlist_add = None;
             st.now = None;
             st.loading = false;
             if let Some(m) = st.media.as_mut() {
@@ -1057,17 +1116,29 @@ fn handle(ui: &Ui, state: &Rc<RefCell<State>>, event: CoreEvent) {
             drop(st);
             say(ui, &summary, Some(Priority::Medium));
         }
-        CoreEvent::Opened { request, container, tracks } => {
+        CoreEvent::Opened { request, container, tracks, positions } => {
             let mut st = state.borrow_mut();
             if st.open_request != Some(request) {
                 return;
             }
             st.open_request = None;
             let summary = s::opened(&container, tracks.len());
-            st.stack.push(Place { screen: Screen::Container { container, tracks }, selection: 0 });
+            st.stack.push(Place { screen: Screen::Container { container, tracks, positions }, selection: 0 });
             fill_list(ui, &mut st);
             drop(st);
             say(ui, &summary, Some(Priority::Low));
+        }
+        CoreEvent::CollectionOpened { request, kind, listing } => {
+            items::collection_opened(ui, state, request, kind, listing);
+        }
+        CoreEvent::FavoriteSet { item, on } => items::favorite_set(ui, state, item, on),
+        CoreEvent::OwnPlaylists(playlists) => items::own_playlists(ui, state, playlists),
+        CoreEvent::AddedToPlaylist { playlist, count, .. } => {
+            say(ui, &s::added_to_playlist(&playlist, count), Some(Priority::Medium));
+        }
+        CoreEvent::PlaylistCreated(playlist) => say(ui, &s::playlist_created(&playlist), Some(Priority::Low)),
+        CoreEvent::RemovedFromPlaylist { playlist, index, .. } => {
+            items::removed_from_playlist(ui, state, &playlist, index);
         }
         CoreEvent::Loading(track) => {
             state.borrow_mut().loading = true;
@@ -1191,7 +1262,10 @@ fn failed(ui: &Ui, state: &Rc<RefCell<State>>, failure: &Failure) {
             _ => {}
         },
         Failure::Search(_) => st.search_request = None,
-        Failure::Open(_) => st.open_request = None,
+        Failure::Open(_) => {
+            st.open_request = None;
+            st.pending_playlist_add = None;
+        }
         Failure::Play { .. } => st.loading = false,
         Failure::Audio(_) => {
             drop(st);
@@ -1294,11 +1368,21 @@ fn fill_list(ui: &Ui, st: &mut State) {
                 }
             }
         }
-        Screen::Container { container, tracks } => {
+        Screen::Container { container, tracks, .. } => {
             let numbered = matches!(container, Container::Album(_));
             let rows: Vec<String> = tracks.iter().map(|t| s::track_row(t, numbered)).collect();
             let label = s::container_label(container);
             if rows.is_empty() { (label, vec![s::EMPTY_CONTAINER.to_owned()], false) } else { (label, rows, true) }
+        }
+        Screen::Collection { kind, listing } => {
+            let rows: Vec<String> = match listing {
+                Listing::Tracks(v) => v.iter().map(|t| s::track_row(t, false)).collect(),
+                Listing::Albums(v) => v.iter().map(s::album_row).collect(),
+                Listing::Artists(v) => v.iter().map(s::artist_row).collect(),
+                Listing::Playlists(v) => v.iter().map(s::playlist_row).collect(),
+            };
+            let label = s::collection_label(*kind).to_owned();
+            if rows.is_empty() { (label, vec![s::collection_empty(*kind).to_owned()], false) } else { (label, rows, true) }
         }
     };
     st.rows_are_items = items;
@@ -1310,57 +1394,26 @@ fn fill_list(ui: &Ui, st: &mut State) {
     ui.panel.layout();
 }
 
-/// A selected result: tracks play from the list they're in; containers open.
-enum Picked {
-    /// The list's tracks, and which one is selected.
-    Tracks(Vec<TrackItem>, usize),
-    Container(Container),
-}
-
-fn picked(ui: &Ui, st: &State) -> Option<Picked> {
-    let index = ui.results.get_selection()? as usize;
-    if !st.rows_are_items {
-        return None;
-    }
-    match &st.top().screen {
-        Screen::Container { tracks, .. } => (index < tracks.len()).then(|| Picked::Tracks(tracks.clone(), index)),
-        Screen::Search => {
-            let r = st.results.as_ref()?;
-            match st.kind {
-                Kind::Tracks => (index < r.tracks.len()).then(|| Picked::Tracks(r.tracks.clone(), index)),
-                Kind::Albums => r.albums.get(index).cloned().map(|a| Picked::Container(Container::Album(a))),
-                Kind::Artists => r.artists.get(index).cloned().map(|a| Picked::Container(Container::Artist(a))),
-                Kind::Playlists => r.playlists.get(index).cloned().map(|p| Picked::Container(Container::Playlist(p))),
-            }
-        }
-    }
-}
-
 /// Enter on a row: play from this track on, or open an album, artist or playlist.
 fn activate(ui: &Ui, state: &Rc<RefCell<State>>) {
-    let mut st = state.borrow_mut();
-    match picked(ui, &st) {
-        Some(Picked::Tracks(tracks, start)) => st.send(Command::PlayTracks { tracks, start }),
-        Some(Picked::Container(container)) => {
-            let request = st.request_id();
-            st.open_request = Some(request);
-            let text = s::opening(&container);
-            st.send(Command::Open { request, container });
-            drop(st);
-            say(ui, &text, None);
+    let item = items::listed_item(ui, &state.borrow());
+    match item {
+        Some(items::Item::Track { tracks, index }) => state.borrow().send(Command::PlayTracks { tracks, start: index }),
+        Some(item) => {
+            if let Some(container) = item.container() {
+                items::open_container(ui, state, container);
+            }
         }
         None => {}
     }
 }
 
-/// Adds the selected result to the queue: a track, or a container's tracks.
+/// Adds the selected item to the queue: a track, or a container's tracks.
 fn add_selected(ui: &Ui, state: &Rc<RefCell<State>>, next: bool) {
     let st = state.borrow();
-    match picked(ui, &st) {
-        Some(Picked::Tracks(tracks, index)) => {
-            st.send(Command::AddToQueue { tracks: vec![tracks[index].clone()], next });
-        }
-        Some(Picked::Container(container)) => st.send(Command::AddContainerToQueue { container, next }),
+    match items::focused_item(ui, &st).map(|i| i.source()) {
+        Some(TrackSource::Tracks(tracks)) => st.send(Command::AddToQueue { tracks, next }),
+        Some(TrackSource::Container(container)) => st.send(Command::AddContainerToQueue { container, next }),
         None => {
             drop(st);
             say(ui, s::SELECT_A_RESULT, Some(Priority::High));

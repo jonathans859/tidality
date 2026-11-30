@@ -4,7 +4,7 @@
 //! from the name.
 
 use tidality_core::{
-    AlbumItem, ArtistItem, AudioFormat, Container, Failure, LoginKind, NowPlaying, PlayFailure,
+    AlbumItem, ArtistItem, AudioFormat, CollectionKind, Container, Failure, LoginKind, NowPlaying, PlayFailure,
     PlaylistItem, Quality, Repeat, SearchResults, TrackItem,
 };
 
@@ -26,6 +26,17 @@ pub const MENU_CLEAR_QUEUE: &str = "&Clear the queue";
 pub const MENU_CLEAR_QUEUE_HELP: &str = "Remove every track from the queue but the one playing";
 pub const MENU_VIEW: &str = "&View";
 pub const MENU_KIND_HELP: &str = "Show this kind of search result";
+pub const MENU_COLLECTION: &str = "&Collection";
+pub const MENU_MY_HELP: &str = "Open this part of your collection";
+
+// Context menus. Items that are also commands take their labels from the keymap.
+pub const CTX_PLAY_FROM_HERE: &str = "&Play from here";
+pub const CTX_PLAY: &str = "&Play";
+pub const CTX_OPEN: &str = "&Open";
+pub const CTX_OPEN_ARTIST: &str = "&Open top tracks";
+pub const CTX_REMOVE_FROM_QUEUE: &str = "&Remove from the queue";
+pub const CTX_REMOVE_FROM_PLAYLIST: &str = "&Remove from this playlist";
+pub const CTX_ARTISTS: &str = "Go to a&rtist";
 
 /// The Repeat item's text, which says the current setting.
 pub fn repeat_menu_label(r: Repeat) -> &'static str {
@@ -226,8 +237,8 @@ fn count_of(n: usize, one: &str, many: &str) -> String {
     if n == 1 { format!("1 {one}") } else { format!("{n} {many}") }
 }
 
-fn artists(names: &[String]) -> String {
-    names.join(", ")
+pub fn artists(list: &[ArtistItem]) -> String {
+    list.iter().map(|a| a.name.as_str()).collect::<Vec<_>>().join(", ")
 }
 
 /// TIDAL often has the version in the title already ("Northern Lights (Remixes)").
@@ -329,6 +340,74 @@ pub fn added(count: usize, next: bool) -> String {
     }
 }
 
+// The collection and playlists.
+pub fn collection_label(kind: CollectionKind) -> &'static str {
+    match kind {
+        CollectionKind::Tracks => "&My tracks:",
+        CollectionKind::Albums => "&My albums:",
+        CollectionKind::Artists => "&My artists:",
+        CollectionKind::Playlists => "&My playlists:",
+    }
+}
+
+pub fn collection_opening(kind: CollectionKind) -> &'static str {
+    match kind {
+        CollectionKind::Tracks => "Opening your tracks\u{2026}",
+        CollectionKind::Albums => "Opening your albums\u{2026}",
+        CollectionKind::Artists => "Opening your artists\u{2026}",
+        CollectionKind::Playlists => "Opening your playlists\u{2026}",
+    }
+}
+
+pub fn collection_opened(kind: CollectionKind, n: usize) -> String {
+    match kind {
+        CollectionKind::Tracks => format!("Your tracks: {}.", count_of(n, "track", "tracks")),
+        CollectionKind::Albums => format!("Your albums: {}.", count_of(n, "album", "albums")),
+        CollectionKind::Artists => format!("Your artists: {}.", count_of(n, "artist", "artists")),
+        CollectionKind::Playlists => format!("Your playlists: {}.", count_of(n, "playlist", "playlists")),
+    }
+}
+
+pub fn collection_empty(kind: CollectionKind) -> &'static str {
+    match kind {
+        CollectionKind::Tracks => "No tracks in your collection yet. Add them from a track's context menu.",
+        CollectionKind::Albums => "No albums in your collection yet. Add them from an album's context menu.",
+        CollectionKind::Artists => "No artists in your collection yet. Add them from an artist's context menu.",
+        CollectionKind::Playlists => "No playlists in your collection yet.",
+    }
+}
+
+pub fn favorite_set(on: bool) -> &'static str {
+    if on { "Added to your collection." } else { "Removed from your collection." }
+}
+
+pub const OWN_PLAYLIST_IN_COLLECTION: &str = "Your own playlists are always in your collection.";
+pub const PLAYLIST_TITLE: &str = "Add to playlist";
+pub const PLAYLIST_CHOOSE: &str = "Choose a playlist:";
+pub const PLAYLIST_NEW: &str = "New playlist\u{2026}";
+pub const PLAYLIST_NEW_TITLE: &str = "New playlist";
+pub const PLAYLIST_NEW_NAME: &str = "Name of the new playlist:";
+pub const PLAYLIST_LOADING: &str = "Getting your playlists\u{2026}";
+pub const PLAYLIST_NOT_YOURS: &str = "This playlist isn't yours, so tracks can't be removed from it.";
+
+pub fn playlist_choice(p: &PlaylistItem) -> String {
+    playlist_row(p)
+}
+
+pub fn added_to_playlist(p: &PlaylistItem, count: usize) -> String {
+    if count == 1 { format!("Added to {}.", p.title) } else { format!("{count} tracks added to {}.", p.title) }
+}
+
+pub fn playlist_created(p: &PlaylistItem) -> String {
+    format!("Playlist {} made.", p.title)
+}
+
+pub fn removed_from_playlist(p: &PlaylistItem) -> String {
+    format!("Removed from {}.", p.title)
+}
+
+pub const NO_ALBUM: &str = "TIDAL doesn't say which album this is on.";
+pub const NO_ARTIST: &str = "TIDAL doesn't say who this is by.";
 pub const SELECT_A_RESULT: &str = "Select a result first.";
 pub const END_OF_QUEUE: &str = "End of the queue.";
 pub const START_OF_QUEUE: &str = "Start of the queue.";
@@ -457,6 +536,11 @@ pub fn failure(f: &Failure) -> String {
         Failure::Session(d) => format!("The saved login couldn't be refreshed: {d}"),
         Failure::Search(d) => format!("Searching failed: {d}"),
         Failure::Open(d) => format!("The list couldn't be loaded: {d}"),
+        Failure::Collection(d) => format!("TIDAL didn't take the change: {d}"),
+        Failure::PlaylistChanged { playlist } => format!(
+            "{} has changed since it was listed, so nothing was removed. Open it again and retry.",
+            playlist.title
+        ),
         Failure::Play { track, reason } => match reason {
             PlayFailure::Unsupported(what) => format!(
                 "{} can't be played yet: TIDAL only offers it in a format Tidality doesn't support ({what}).",

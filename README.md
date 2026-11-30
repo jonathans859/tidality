@@ -9,7 +9,7 @@ Status: **Phase 2 (player)**. The app logs in, searches tracks, albums, artists 
 | Crate | Folder | What it does |
 | --- | --- | --- |
 | `tidality` | `app/` | The app: one wxDragon window (native controls only), every UI string in `app/src/strings.rs` |
-| `tidality-core` | `core/` | TIDAL API through `tidlers` (credentials, login by device code and PKCE, session refresh, search, albums, playlists, playback info) and the engine that runs it and playback on its own threads |
+| `tidality-core` | `core/` | TIDAL API through `tidlers` (credentials, login by device code and PKCE, session refresh, search, albums, playlists, the collection, editing your playlists, playback info) and the engine that runs it and playback on its own threads |
 | `tidality-player` | `player/` | Manifest parsing (JSON and DASH MPD), the DASH fMP4 remux (FLAC and AAC), HTTP streaming, decoding with Symphonia, gapless output with cpal, the queue |
 | `tidality-spike` | `spike/` | Phase 0 command-line tool, kept for measuring. It goes away later. |
 
@@ -73,6 +73,13 @@ The app is `target/release/tidality` (`.exe` on Windows). Not yet built or tried
 | Ctrl+T | Say the time into the track |
 | Ctrl+S | Shuffle on or off |
 | Ctrl+R | Repeat: off, the whole queue, this track |
+| Ctrl+Shift+1 to Ctrl+Shift+4 | Your collection: tracks, albums, artists, playlists |
+| Ctrl+L, Ctrl+Shift+L | Add the selected item to your collection, take it out |
+| Ctrl+Shift+P | Add the selected track, album or playlist to one of your playlists, or a new one |
+| Ctrl+Shift+A | Go to the selected track's album |
+| Ctrl+Shift+R | Go to the selected item's artist (with several, a menu to choose) |
+| Delete on a result | In your collection, take it out; in one of your playlists, take the track out of it |
+| Applications key or Shift+F10 | The context menu of the selected result or queue track |
 
 In the search field, the keys it edits with (Ctrl+Left, Shift+Right, Home…) stay with the field. Ctrl+Shift+arrows are left alone everywhere, for selecting by word.
 
@@ -82,6 +89,10 @@ In the search field, the keys it edits with (Ctrl+Left, Shift+Right, Home…) st
 - *Everywhere*: system-wide shortcuts for playback, which work from any program. They need Ctrl, Alt or Win. The defaults are Ctrl+Alt+Shift+Space (pause or resume), Ctrl+Alt+Shift+Right and Left (next, previous) and Ctrl+Alt+Shift+Up and Down (volume); stop and seeking have none until you set them. A shortcut another program already holds is reported at start. Windows only for now.
 
 Changes are saved to `shortcuts.json` beside the settings, as differences from the defaults. Media keys (play/pause, next, previous, stop) work too, and Windows' media flyout shows the track.
+
+**The collection and context menus.** *Collection* opens what you have saved in TIDAL. Each list replaces the results, and Backspace goes back. The context menu of a result or queue track has what can be done with it: play or open it, play it next, queue it, add it to or take it out of your collection, add it to a playlist, take it out of the playlist you are in (your own playlists only), go to its album or artist. The commands that are in the menus too work on the queue's selection while the queue has the focus, and on the results' otherwise.
+
+Tidality doesn't ask TIDAL whether every search result is in your collection, so a result offers *Add to my collection* until a collection list has shown it there. Adding something twice does no harm. Your own playlists are always in your collection. Adding to a playlist doesn't check for tracks already in it.
 
 **The queue** sits between the results and *Now playing*. Its current track starts with "Playing:", "Paused:" or "Stopped:". Rows change without being read out again; track changes are spoken. When the next track has the same sample rate and channels, it is lined up 20 seconds before the end and follows without a gap; otherwise there is a short break while the output reopens. The queue isn't kept when Tidality closes yet. *Queue, Clear the queue* empties it, except for a track that is playing.
 

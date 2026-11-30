@@ -44,6 +44,15 @@ pub enum Action {
     ShowPlaylists,
     GoBack,
     GoToSearch,
+    AddToCollection,
+    RemoveFromCollection,
+    AddToPlaylist,
+    GoToAlbum,
+    GoToArtist,
+    ShowMyTracks,
+    ShowMyAlbums,
+    ShowMyArtists,
+    ShowMyPlaylists,
 }
 
 /// Which tab of the dialog, and which keymap.
@@ -60,7 +69,7 @@ impl Scope {
 }
 
 impl Action {
-    pub const ALL: [Action; 22] = [
+    pub const ALL: [Action; 31] = [
         Action::PlayPause,
         Action::Stop,
         Action::Next,
@@ -83,6 +92,15 @@ impl Action {
         Action::ShowPlaylists,
         Action::GoBack,
         Action::GoToSearch,
+        Action::AddToCollection,
+        Action::RemoveFromCollection,
+        Action::AddToPlaylist,
+        Action::GoToAlbum,
+        Action::GoToArtist,
+        Action::ShowMyTracks,
+        Action::ShowMyAlbums,
+        Action::ShowMyArtists,
+        Action::ShowMyPlaylists,
     ];
 
     /// Those that can work from other programs: playback only.
@@ -124,6 +142,15 @@ impl Action {
             Action::ShowPlaylists => "show_playlists",
             Action::GoBack => "go_back",
             Action::GoToSearch => "go_to_search",
+            Action::AddToCollection => "add_to_collection",
+            Action::RemoveFromCollection => "remove_from_collection",
+            Action::AddToPlaylist => "add_to_playlist",
+            Action::GoToAlbum => "go_to_album",
+            Action::GoToArtist => "go_to_artist",
+            Action::ShowMyTracks => "show_my_tracks",
+            Action::ShowMyAlbums => "show_my_albums",
+            Action::ShowMyArtists => "show_my_artists",
+            Action::ShowMyPlaylists => "show_my_playlists",
         }
     }
 
@@ -157,6 +184,15 @@ impl Action {
             Action::ShowPlaylists => "&Playlists",
             Action::GoBack => "&Back",
             Action::GoToSearch => "&Search",
+            Action::AddToCollection => "Add to my &collection",
+            Action::RemoveFromCollection => "&Remove from my collection",
+            Action::AddToPlaylist => "Add to &playlist\u{2026}",
+            Action::GoToAlbum => "Go to a&lbum",
+            Action::GoToArtist => "Go to a&rtist",
+            Action::ShowMyTracks => "My &tracks",
+            Action::ShowMyAlbums => "My &albums",
+            Action::ShowMyArtists => "My a&rtists",
+            Action::ShowMyPlaylists => "My &playlists",
         }
     }
 
@@ -183,6 +219,14 @@ impl Action {
             }
             Action::GoBack => "Go back to the previous list",
             Action::GoToSearch => "Go to the search field",
+            Action::AddToCollection => "Add the selected item to your TIDAL collection",
+            Action::RemoveFromCollection => "Take the selected item out of your TIDAL collection",
+            Action::AddToPlaylist => "Add the selected track, album or playlist to one of your playlists",
+            Action::GoToAlbum => "Open the album the selected track is on",
+            Action::GoToArtist => "Open the top tracks of the selected item's artist",
+            Action::ShowMyTracks | Action::ShowMyAlbums | Action::ShowMyArtists | Action::ShowMyPlaylists => {
+                crate::strings::MENU_MY_HELP
+            }
         }
     }
 
@@ -225,6 +269,15 @@ impl Action {
                 Action::ShowPlaylists => "Ctrl+4",
                 Action::GoBack => "Alt+Left",
                 Action::GoToSearch => "Ctrl+F",
+                Action::AddToCollection => "Ctrl+L",
+                Action::RemoveFromCollection => "Ctrl+Shift+L",
+                Action::AddToPlaylist => "Ctrl+Shift+P",
+                Action::GoToAlbum => "Ctrl+Shift+A",
+                Action::GoToArtist => "Ctrl+Shift+R",
+                Action::ShowMyTracks => "Ctrl+Shift+1",
+                Action::ShowMyAlbums => "Ctrl+Shift+2",
+                Action::ShowMyArtists => "Ctrl+Shift+3",
+                Action::ShowMyPlaylists => "Ctrl+Shift+4",
             },
             // Ctrl+Alt+Shift: NVDA and JAWS use Ctrl+Alt+arrows for tables.
             Scope::Global => match self {

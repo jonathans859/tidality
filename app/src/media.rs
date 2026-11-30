@@ -29,7 +29,7 @@ impl Media {
     }
 
     pub fn playing(&mut self, now: &NowPlaying) {
-        let artist = now.track.artists.join(", ");
+        let artist = crate::strings::artists(&now.track.artists);
         let _ = self.controls.set_metadata(MediaMetadata {
             title: Some(&now.track.title),
             album: now.track.album.as_deref(),
