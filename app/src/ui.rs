@@ -678,20 +678,10 @@ fn seek_from_slider(ui: &Ui, state: &Rc<RefCell<State>>, step: f64) {
     let _ = before;
 }
 
-/// Whether the search, kind and results show in the current view.
-fn lists_shown(st: &State) -> bool {
-    !st.player || st.settings.layout.search_in_player
-}
-
 /// Whether the queue shows in the current view.
 fn queue_shown(st: &State) -> bool {
     let layout = st.settings.layout;
     if st.player { layout.queue_in_player } else { layout.queue_in_main }
-}
-
-/// The focus is on the search, kind or results.
-fn lists_focused(ui: &Ui) -> bool {
-    ui.search.has_focus() || ui.kind.has_focus() || ui.results.has_focus()
 }
 
 /// Shows the player view, with the focus on Play/Pause.
@@ -704,14 +694,6 @@ fn enter_player_focusing(ui: &Ui, st: &mut State, focus: &dyn WxWidget) {
     st.player = true;
     sync_position(ui, st);
     apply_view_focusing(ui, st, Some(focus));
-}
-
-/// Makes the search and results show, leaving the player view unless it shows them too.
-/// The caller puts the focus on them.
-fn show_lists(ui: &Ui, st: &mut State, focus: &dyn WxWidget) {
-    if !lists_shown(st) {
-        leave_player(ui, st, Some(focus));
-    }
 }
 
 /// Moves the focus to the queue, on the track playing, switching views when only the other
@@ -895,7 +877,7 @@ fn apply_view(ui: &Ui, st: &State) {
 fn apply_view_focusing(ui: &Ui, st: &State, focus: Option<&dyn WxWidget>) {
     let login = st.view == View::Login;
     let main = st.view == View::Main;
-    let lists = main && lists_shown(st);
+    let lists = main && !st.player;
     let queue = main && queue_shown(st);
     let player = main && st.player;
     let idle = login && st.login == Login::Idle;
@@ -1048,8 +1030,8 @@ fn edit_settings(ui: &Ui, state: &Rc<RefCell<State>>) {
     if chosen.layout != st.settings.layout {
         st.settings.layout = chosen.layout;
         st.send(Command::SetLayout(chosen.layout));
-        // The focus may be on a list that's going; it goes where the view starts.
-        let focus: Option<&dyn WxWidget> = if (ui.queue.has_focus() && !queue_shown(&st)) || (lists_focused(ui) && !lists_shown(&st)) {
+        // The focus may be on the queue as it goes; it goes where the view starts.
+        let focus: Option<&dyn WxWidget> = if ui.queue.has_focus() && !queue_shown(&st) {
             if st.player { Some(&ui.play as &dyn WxWidget) } else { Some(&ui.results) }
         } else {
             None
@@ -1249,14 +1231,12 @@ fn bind(ui: Ui, state: &Rc<RefCell<State>>) {
         // menu shortcuts and are left to the menu.
         let state = state.clone();
         ui.frame.on_char_hook(move |event| {
-            // Backspace leaves the player view, as it leaves a list, except in the search and
-            // results it may show: there it deletes and goes back.
+            // Backspace leaves the player view, as it leaves a list. No control there edits.
             if let WindowEventData::Keyboard(key) = &event
                 && key.get_key_code() == Some(WXK_BACK)
                 && !key.control_down()
                 && !key.alt_down()
                 && !key.shift_down()
-                && !lists_focused(&ui)
                 && let Ok(mut st) = state.try_borrow_mut()
                 && st.player
             {
@@ -1533,8 +1513,6 @@ fn player_view_action(ui: &Ui, state: &Rc<RefCell<State>>, action: Action) -> bo
             true
         }
         _ if !st.player => false,
-        // In lists shown in the player view, Back goes back a list there.
-        Action::GoBack if lists_shown(&st) && lists_focused(ui) => false,
         Action::GoBack => {
             leave_player(ui, &mut st, None);
             true
@@ -1542,11 +1520,11 @@ fn player_view_action(ui: &Ui, state: &Rc<RefCell<State>>, action: Action) -> bo
         // The main view's handling serves both views.
         Action::GoToQueue => false,
         Action::GoToSearch => {
-            show_lists(ui, &mut st, &ui.search);
+            leave_player(ui, &mut st, Some(&ui.search));
             false
         }
         Action::ShowTracks | Action::ShowAlbums | Action::ShowArtists | Action::ShowPlaylists => {
-            show_lists(ui, &mut st, &ui.results);
+            leave_player(ui, &mut st, Some(&ui.results));
             false
         }
         _ => false,
@@ -1777,7 +1755,7 @@ fn handle(ui: &Ui, state: &Rc<RefCell<State>>, event: CoreEvent) {
             let summary = s::opened(&container, tracks.len());
             st.stack.push(Place { screen: Screen::Container { container, tracks, positions }, selection: 0 });
             fill_list(ui, &mut st);
-            show_lists(ui, &mut st, &ui.results);
+            leave_player(ui, &mut st, Some(&ui.results));
             drop(st);
             ui.results.set_focus();
             say(ui, &summary, Some(Priority::Low));
@@ -1814,7 +1792,7 @@ fn handle(ui: &Ui, state: &Rc<RefCell<State>>, event: CoreEvent) {
             };
             st.stack.push(Place { screen, selection: 0 });
             fill_list(ui, &mut st);
-            show_lists(ui, &mut st, &ui.results);
+            leave_player(ui, &mut st, Some(&ui.results));
             drop(st);
             ui.results.set_focus();
             say(ui, &summary, Some(Priority::Low));

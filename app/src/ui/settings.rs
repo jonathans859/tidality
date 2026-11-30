@@ -1,4 +1,4 @@
-//! The Settings dialog: where the sound goes, what each view shows, and updates.
+//! The Settings dialog: where the sound goes, where the queue shows, and updates.
 //!
 //! Standard controls only, each label created right before its control so screen readers
 //! name the control after it. OK is the default button and Escape cancels.
@@ -59,7 +59,6 @@ pub(super) fn show(parent: &Frame, current: &Settings) -> Option<Chosen> {
     };
     let queue_in_main = check_box(s::SETTINGS_QUEUE_IN_MAIN, current.layout.queue_in_main);
     let queue_in_player = check_box(s::SETTINGS_QUEUE_IN_PLAYER, current.layout.queue_in_player);
-    let search_in_player = check_box(s::SETTINGS_SEARCH_IN_PLAYER, current.layout.search_in_player);
 
     let check = CheckBox::builder(&panel).with_label(s::SETTINGS_CHECK_UPDATES).build();
     check.set_value(current.check_for_updates);
@@ -97,7 +96,6 @@ pub(super) fn show(parent: &Frame, current: &Settings) -> Option<Chosen> {
         layout: Layout {
             queue_in_main: queue_in_main.get_value(),
             queue_in_player: queue_in_player.get_value(),
-            search_in_player: search_in_player.get_value(),
         },
         check_for_updates: check.get_value(),
         update_channel: channel.get_selection().and_then(|i| channels.get(i as usize).copied()).unwrap_or_default(),

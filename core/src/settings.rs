@@ -32,20 +32,18 @@ pub struct Settings {
     pub layout: Layout,
 }
 
-/// Which lists the main view and the player view show. The main view always has the search
-/// and its results, and the player view its controls.
+/// Where the queue shows. The main view always has the search and its results, and the
+/// player view its controls.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Layout {
     pub queue_in_main: bool,
     pub queue_in_player: bool,
-    /// The search, kind and results in the player view too.
-    pub search_in_player: bool,
 }
 
 impl Default for Layout {
     fn default() -> Self {
-        Self { queue_in_main: true, queue_in_player: true, search_in_player: false }
+        Self { queue_in_main: true, queue_in_player: true }
     }
 }
 
@@ -111,6 +109,6 @@ mod tests {
         assert_eq!(s.update_channel, UpdateChannel::Stable);
         assert_eq!(s.layout, Layout::default());
         let s: Settings = serde_json::from_str(r#"{"layout":{"queue_in_main":false}}"#).unwrap();
-        assert!(!s.layout.queue_in_main && s.layout.queue_in_player && !s.layout.search_in_player);
+        assert!(!s.layout.queue_in_main && s.layout.queue_in_player);
     }
 }
