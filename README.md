@@ -208,6 +208,19 @@ Then, from the repository:
 TIDALITY_DASH_FIXTURE=http://127.0.0.1:8765/ cargo test -p tidality-player -- --ignored
 ```
 
+## Future plans
+
+Nothing here is scheduled; each would be a phase of its own, picked when it's wanted.
+
+- **Playlist editing:** reorder the tracks of your own playlists, and delete a playlist.
+- **Sort and filter** the lists.
+- **Copy link** to a track, album, artist or playlist.
+- **Credits:** who wrote, produced and played on a track.
+- **Playback reporting:** find out whether Tidality can tell TIDAL what you play, so it counts in your history and recommendations.
+- **Speaking from the background:** announcements for NVDA while Tidality isn't the window in front (prism bindings, perhaps).
+- **The first release, v0.1.0:** waits for a Developer ID certificate, so the macOS build can be notarized.
+- **iOS:** a SwiftUI app with VoiceOver over the same Rust core, through UniFFI. It would be installed on your own devices or through TestFlight, as App Review is unlikely to accept an unofficial TIDAL client.
+
 ## License
 
 MIT
