@@ -25,6 +25,8 @@ tidality-spike <command>
   login-pkce-start             PKCE login, step 1: prints the login URL.
   login-pkce-finish <url>      PKCE login, step 2: paste the URL the browser ended on.
   whoami [--session S]         Refresh the token, show user and subscription.
+  folder-make <name> / folder-remove <id>
+                               CHANGES THE ACCOUNT: an empty playlist folder, for probes.
   get <path> [--v2|--open] [k=v ...]  GET an API path (v1 or v2 with the country code, or
                                OpenAPI) and print its JSON.
   search <query> [--session S]  List matching tracks with their tiers.
@@ -384,6 +386,17 @@ async fn main() -> Result<()> {
 ")),
                 None => println!("no lyrics"),
             }
+        }
+        "folder-make" => {
+            // Writes to the account: an empty folder at the top. Remove it with folder-remove.
+            let session = open_session(&args).await?;
+            let name = args.get(1).context("folder-make <name>")?;
+            println!("{}", session.test_create_folder(name, None).await?);
+        }
+        "folder-remove" => {
+            let session = open_session(&args).await?;
+            session.test_remove_folder(args.get(1).context("folder-remove <id>")?).await?;
+            println!("removed");
         }
         "folder-test" => {
             // Writes to the account: two empty folders, one inside the other, read and removed again.
