@@ -54,6 +54,9 @@ jobs:
     needs: version
     runs-on: windows-latest
     timeout-minutes: 60
+    env:
+      # bindgen, for wxDragon's bindings.
+      LIBCLANG_PATH: C:\Program Files\LLVM\bin
     steps:
       - uses: actions/checkout@v7
       - name: Set up MSVC
@@ -62,24 +65,30 @@ jobs:
           arch: x64
       - name: Install Rust
         run: rustup update stable --no-self-update
-      - name: Install Ninja
-        run: choco install ninja -y
-      # wxdragon-sys builds wxWidgets with CMake into these folders, which rust-cache doesn't
-      # know about. The key's "static-crt" keeps out any cache built against the DLL runtime.
+      # wxWidgets' build stays in wxdragon-sys's OUT_DIR, which rust-cache keeps. The key's
+      # "static-crt" keeps out any cache built against the DLL runtime. A cancelled run must
+      # not save a nearly empty cache under the key every later run restores.
       - name: Cache Rust dependencies
         uses: Swatinem/rust-cache@v2
         with:
           key: static-crt
           cache-on-failure: false
-          cache-directories: |
-            target/release/wxwidgets_cmake_build
-            target/release/wxdragon_sys_cmake_build
       # tidality.zip and tidality_setup.exe in target/dist, each with a .minisig (xtask/).
       - name: Package
         env:
           MINISIGN_KEY: ${{ secrets.MINISIGN_KEY }}
           MINISIGN_PASSWORD: ${{ secrets.MINISIGN_PASSWORD }}
         run: cargo xtask package
+      # The app must know its commit, or the development channel offers it itself forever; and
+      # nothing goes out that the app's own key wouldn't accept.
+      - name: Check the build
+        shell: bash
+        run: |
+          set -euo pipefail
+          grep -qa "$GITHUB_SHA" target/release/tidality.exe || { echo "::error::tidality.exe doesn't carry commit $GITHUB_SHA"; exit 1; }
+          for f in tidality.zip tidality_setup.exe; do
+            RELEASE_FILE="$PWD/target/dist/$f" cargo test --release -p tidality release_signature -- --ignored
+          done
       - uses: actions/upload-artifact@v7
         with:
           name: tidality-windows
@@ -115,9 +124,6 @@ jobs:
         with:
           key: ${{ env.XCODE_KEY }}
           cache-on-failure: false
-          cache-directories: |
-            target/release/wxwidgets_cmake_build
-            target/release/wxdragon_sys_cmake_build
       # Tidality.app in tidality.dmg, signed and notarized when the Apple secrets are set,
       # with a .minisig (xtask/). shipfitter reads its own variable names.
       - name: Package
@@ -142,6 +148,11 @@ jobs:
           fi
           unset ASC_KEY_P8
           cargo xtask package
+      - name: Check the build
+        run: |
+          set -euo pipefail
+          grep -qa "$GITHUB_SHA" target/release/tidality || { echo "::error::tidality doesn't carry commit $GITHUB_SHA"; exit 1; }
+          RELEASE_FILE="$PWD/target/dist/tidality.dmg" cargo test --release -p tidality release_signature -- --ignored
       - uses: actions/upload-artifact@v7
         with:
           name: tidality-macos
@@ -185,8 +196,14 @@ jobs:
             previous=$(git describe --tags --abbrev=0 --match 'v*' "${GITHUB_SHA}" 2>/dev/null || true)
           fi
           range="${previous:+$previous..}${GITHUB_SHA}"
-          git log --no-merges --max-count=100 --abbrev=7 --pretty=format:'- %h %s' "$range" > notes.md
-          echo >> notes.md
+          # %H cut to seven, as ship-shape compares seven; %h grows when a hash gets ambiguous.
+          git log --max-count=100 --pretty=format:'%H %s' "$range" \
+            | awk '{ printf "- %s %s\n", substr($1, 1, 7), substr($0, 42) }' > notes.md
+          first=$(head -n1 notes.md | cut -d' ' -f2)
+          if [ "$first" != "${GITHUB_SHA:0:7}" ]; then
+            echo "::error::The notes start with $first, not this build's commit ${GITHUB_SHA:0:7}."
+            exit 1
+          fi
           cat notes.md
       - name: Publish the version
         if: github.ref_type == 'tag'
