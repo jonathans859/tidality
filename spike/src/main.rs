@@ -398,6 +398,22 @@ async fn main() -> Result<()> {
             session.remove_folder(args.get(1).context("folder-remove <id>")?).await?;
             println!("removed");
         }
+        "playlist-make" => {
+            // Writes to the account: a playlist of its own for a probe. Remove it with playlist-delete.
+            let session = open_session(&args).await?;
+            let name = args.get(1).context("playlist-make <name> [track ids]")?;
+            let ids: Vec<u64> = args[2..].iter().filter_map(|a| a.parse().ok()).collect();
+            let made = session.create_playlist(name).await?;
+            if !ids.is_empty() {
+                session.add_to_playlist(&made.uuid, &ids).await?;
+            }
+            println!("{}", made.uuid);
+        }
+        "playlist-delete" => {
+            let session = open_session(&args).await?;
+            session.delete_playlist(args.get(1).context("playlist-delete <uuid>")?).await?;
+            println!("deleted");
+        }
         "folder-test" => {
             // Writes to the account, with a playlist and a folder of its own, both removed again:
             // move the playlist in, list, rename, then remove the folder with it inside.
