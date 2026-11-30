@@ -2167,6 +2167,10 @@ fn fill_list(ui: &Ui, st: &mut State) {
             let rows = bio.into_iter().chain(page.sections.iter().map(s::section_row)).collect();
             (s::page_label(s::page_title(page)), rows, true)
         }
+        Screen::Section { title, folder: Some(_), entries, .. } if entries.is_empty() => {
+            // Its last playlist moved out.
+            (s::page_label(title), vec![s::FOLDER_EMPTY.to_owned()], false)
+        }
         Screen::Section { title, entries, more, .. } => {
             let mixed = entries.windows(2).any(|w| std::mem::discriminant(&w[0]) != std::mem::discriminant(&w[1]));
             let mut rows: Vec<String> = entries.iter().map(|e| s::entry_row(e, mixed)).collect();
