@@ -2,41 +2,74 @@
 
 A lightweight, screen-reader-accessible TIDAL desktop client for Windows and macOS, written in Rust.
 
-Status: **Phase 0 (spike)**. There is no app yet, only a command-line tool that logs in, resolves tracks and plays them, to prove the approach.
+Status: **Phase 1 (UI skeleton)**. The app logs in, searches tracks, albums, artists and playlists, opens albums, playlists and an artist's top tracks, and plays a track at up to Hi-Res. Queue, global shortcuts and your collection come in later phases.
 
 ## Layout
 
 | Crate | Folder | What it does |
 | --- | --- | --- |
-| `tidality-core` | `core/` | TIDAL API through `tidlers`: credentials, login (device code and PKCE), session refresh, track and playback info |
+| `tidality` | `app/` | The app: one wxDragon window (native controls only), every UI string in `app/src/strings.rs` |
+| `tidality-core` | `core/` | TIDAL API through `tidlers` (credentials, login by device code and PKCE, session refresh, search, albums, playlists, playback info) and the engine that runs it and playback on its own threads |
 | `tidality-player` | `player/` | Manifest parsing (JSON and DASH MPD), the DASH fMP4-to-FLAC remux, HTTP streaming, decoding with Symphonia, output with cpal |
-| `tidality-spike` | `spike/` | Phase 0 command-line tool. It goes away once the app exists. |
+| `tidality-spike` | `spike/` | Phase 0 command-line tool, kept for measuring. It goes away later. |
 
 `vendor/tidlers` is tidlers 0.6.0 with one change: its reqwest dependency has `default-features = false`, so TLS goes through `ring` and not the bigger aws-lc-rs. It's wired in through `[patch.crates-io]` and goes away once upstream offers that choice.
 
-`tidality-player` doesn't depend on the API crate. It takes a manifest's MIME type and text, so both crates can later be wrapped for other front ends.
+`tidality-player` doesn't depend on the API crate. It takes a manifest's MIME type and text. The app never touches tokio: it sends the core's `Engine` plain `Command`s and gets plain `Event`s back, so the core can later be wrapped for other front ends.
 
 ## Building
 
 You need Rust 1.95 or newer (stable).
 
+The first build compiles wxWidgets from source, which takes several minutes; later builds reuse it.
+
 ### Windows
 
 1. Install Rust with [rustup](https://rustup.rs) and the MSVC toolchain.
-2. Install the Visual Studio Build Tools with the "Desktop development with C++" workload. `ring` (TLS) compiles a little C and assembly, and finds MSVC by itself; `cl` doesn't need to be on `PATH`.
-3. `cargo build --release`
+2. Install the Visual Studio Build Tools with the "Desktop development with C++" workload. wxWidgets and `ring` (TLS) are compiled with it.
+3. Install [CMake](https://cmake.org) 3.24 or newer and put it on `PATH`.
+4. wxDragon's bindings need `libclang.dll`. Install LLVM, or extract `libclang.dll` from the `libclang` Python wheel, and set the user environment variable `LIBCLANG_PATH` to its folder.
+5. `cargo build --release`
+
+`.cargo/config.toml` links the C/C++ runtime statically, so the exe runs without the Visual C++ Redistributable. `app/app.manifest` is embedded by `app/build.rs`; without it the exe dies before `main` (wxWidgets needs Common Controls 6).
 
 ### macOS
 
 1. Install the Xcode command line tools: `xcode-select --install`
-2. Install Rust with [rustup](https://rustup.rs).
+2. Install Rust with [rustup](https://rustup.rs), and CMake (for example `brew install cmake`).
 3. `cargo build --release`
 
-The binary is `target/release/tidality-spike` (`.exe` on Windows).
+The app is `target/release/tidality` (`.exe` on Windows). Not yet built or tried on macOS.
+
+## Using the app
+
+**Where it keeps its files.** A copy run from a folder of its own (as `target/release` is) keeps its settings, login and log beside the exe, so the folder can be moved as a whole. Set the environment variable `TIDALITY_CONFIG_DIR` to use another folder, for example `%APPDATA%\Tidality`, where the spike keeps its login: the app picks that up.
+
+**First start.** With no client credentials yet, Tidality offers to save the ones that come with the tidlers library to `credentials.json` (see below). Then it asks you to log in:
+
+- **Log in with a browser** (for Hi-Res): copy the address or press *Open in browser*, log in, and paste the address the browser ends on (a "not found" page) into the field, within a few minutes. Enter or *Finish login* completes it.
+- **Log in with a device code**: open the address, approve the code it reads out, and Tidality carries on by itself. TIDAL gives this login at most 16-bit / 44.1 kHz.
+
+**Keys.**
+
+| Key | Does |
+| --- | --- |
+| Enter in the search field | Search tracks, albums, artists and playlists at once |
+| Down arrow in the search field | Go to the results |
+| Ctrl+1 to Ctrl+4 | Show tracks, albums, artists or playlists |
+| Enter on a result | Play a track, or open an album, playlist or artist (top tracks) |
+| Backspace or Alt+Left | Back to the previous list |
+| Ctrl+F | Go to the search field |
+| Ctrl+P | Pause or resume |
+| Ctrl+Shift+S | Stop |
+| Ctrl+Up, Ctrl+Down | Volume |
+| Ctrl+T | Say the time into the track |
+
+The *Now playing* field (Tab to it) has the track, album, the format as it arrives ("24-bit / 96 kHz FLAC") and where the sound goes. Track changes, results and errors are spoken; nothing is spoken while a track just plays. *Playback, Quality* picks the tier asked for first (Hi-Res by default); lower ones are tried when a tier can't be played.
 
 ## Using the spike
 
-Run the binary with no arguments for the list of commands. The config folder is `%APPDATA%\Tidality` on Windows and `~/Library/Application Support/Tidality` on macOS. The environment variable `TIDALITY_CONFIG_DIR` overrides it.
+The binary is `target/release/tidality-spike`. Run it with no arguments for the list of commands. The config folder is `%APPDATA%\Tidality` on Windows and `~/Library/Application Support/Tidality` on macOS. The environment variable `TIDALITY_CONFIG_DIR` overrides it.
 
 1. **Client credentials.** Tidality doesn't compile any in, because TIDAL rotates them. Put them in `credentials.json` in the config folder:
 
@@ -56,7 +89,7 @@ Run the binary with no arguments for the list of commands. The config folder is 
 4. `tidality-spike resolve <id>` reports what TIDAL returns for all four tiers.
 5. `tidality-spike play <id> HI_RES_LOSSLESS --volume 0.2 --script "10:fwd=30,20:back=5,30:seek=120,40:stop"` plays the track with scripted seeks, reporting position, seek times and underruns.
 
-The spike keeps sessions (tokens included) as plain files in the config folder. The app will keep them in the system credential store.
+The spike and, for now, the app keep the login (tokens included) as plain files in the config folder. Moving them to the system credential store is planned.
 
 ## Testing the DASH remux
 
