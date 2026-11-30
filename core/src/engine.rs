@@ -18,8 +18,10 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use tidality_player::queue::{Queue, Repeat};
-use tidality_player::{Manifest, Playback, Source};
+use tidality_player::{ExclusiveFailure, Manifest, OutputPrefs, Playback, Source};
 use tokio::sync::{RwLock, Semaphore, mpsc};
+
+use crate::vault::Vault;
 
 use crate::catalog::{
     CollectionKind, Container, Entry, Favorite, Listing, Page, PageRef, PlaylistItem, RadioSeed, SearchResults, Section,
@@ -27,7 +29,7 @@ use crate::catalog::{
 };
 use crate::discover::Resolved;
 use crate::links::Link;
-use crate::settings::Settings;
+use crate::settings::{Settings, UpdateChannel};
 use crate::{Credentials, LoginKind, Quality, Session};
 
 const CREDENTIALS_FILE: &str = "credentials.json";
@@ -118,6 +120,11 @@ pub enum Command {
     SetCollectionKind(CollectionKind),
     /// 0.0 to 1.0.
     SetVolume(f32),
+    /// The output device and mode, from the next track on.
+    SetOutput(OutputPrefs),
+    /// Whether to look for updates at start, and on which channel. Kept in the settings for
+    /// the front end, which does the looking.
+    SetUpdates { check: bool, channel: UpdateChannel },
     /// Answered by [`Event::Position`].
     QueryPosition,
 }
@@ -157,6 +164,10 @@ pub struct AudioOutput {
     /// The rate the device itself runs at. When it differs from the stream's, the system
     /// resamples (Windows in shared mode).
     pub device_rate: u32,
+    /// Bits per sample in exclusive mode; `None` in shared mode.
+    pub exclusive_bits: Option<u16>,
+    /// Exclusive mode was asked for and couldn't be had: why.
+    pub exclusive_failed: Option<ExclusiveFailure>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -410,6 +421,7 @@ async fn run(
 ) {
     let settings = Settings::load(&dir);
     let _ = audio.send(AudioCmd::Volume(settings.volume));
+    let _ = audio.send(AudioCmd::Output(output_prefs(&settings)));
     let seed = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos() as u64)
@@ -569,6 +581,7 @@ impl Core {
                 for name in std::iter::once(SESSION_FILE).chain(OLD_SESSION_FILES) {
                     let _ = std::fs::remove_file(self.shared.dir.join(name));
                 }
+                Vault::new(&self.shared.dir).forget();
                 self.shared.emit(Event::LoggedOut);
             }
             Command::Search { request, query } => {
@@ -872,6 +885,17 @@ impl Core {
                 let v = v.clamp(0.0, 1.0);
                 self.settings.volume = v;
                 let _ = self.shared.audio.send(AudioCmd::Volume(v));
+                self.save_settings();
+            }
+            Command::SetOutput(prefs) => {
+                self.settings.output_device = prefs.device.clone();
+                self.settings.exclusive = prefs.exclusive;
+                let _ = self.shared.audio.send(AudioCmd::Output(prefs));
+                self.save_settings();
+            }
+            Command::SetUpdates { check, channel } => {
+                self.settings.check_for_updates = check;
+                self.settings.update_channel = channel;
                 self.save_settings();
             }
             Command::QueryPosition => {
@@ -1186,6 +1210,10 @@ async fn account(session: &Session) -> Account {
     }
 }
 
+fn output_prefs(settings: &Settings) -> OutputPrefs {
+    OutputPrefs { device: settings.output_device.clone(), exclusive: settings.exclusive }
+}
+
 fn load_credentials(dir: &Path) -> Result<Option<Credentials>, String> {
     let path = dir.join(CREDENTIALS_FILE);
     let text = match std::fs::read_to_string(&path) {
@@ -1203,10 +1231,11 @@ fn save_credentials(dir: &Path, creds: &Credentials) -> std::io::Result<()> {
 }
 
 fn load_session(dir: &Path) -> Option<Session> {
+    let vault = Vault::new(dir);
     for name in std::iter::once(SESSION_FILE).chain(OLD_SESSION_FILES) {
         let path = dir.join(name);
         let Ok(text) = std::fs::read_to_string(&path) else { continue };
-        match Session::from_json(&text) {
+        match Session::from_json(&vault.open(&text)) {
             Ok(s) if s.is_logged_in() => {
                 tracing::info!("login restored from {}", path.display());
                 return Some(s);
@@ -1218,8 +1247,10 @@ fn load_session(dir: &Path) -> Option<Session> {
     None
 }
 
+/// Writes the login, its tokens going to the system's credential store.
 fn save_session(dir: &Path, session: &Session) {
-    if let Err(e) = crate::files::write_atomically(&dir.join(SESSION_FILE), session.to_json().as_bytes()) {
+    let json = Vault::new(dir).seal(&session.to_json());
+    if let Err(e) = crate::files::write_atomically(&dir.join(SESSION_FILE), json.as_bytes()) {
         tracing::warn!("saving the login: {e}");
     }
 }
@@ -1236,6 +1267,8 @@ enum AudioCmd {
     TogglePause,
     Stop,
     Volume(f32),
+    /// Where the next output stream opens.
+    Output(OutputPrefs),
     Position,
     SeekBy(f64),
     SeekTo(f64),
@@ -1293,6 +1326,7 @@ struct Audio {
     asked: bool,
     paused: bool,
     volume: f32,
+    prefs: OutputPrefs,
     seq: u64,
 }
 
@@ -1309,6 +1343,7 @@ impl Default for Audio {
             asked: false,
             paused: false,
             volume: 0.5,
+            prefs: OutputPrefs::default(),
             seq: 0,
         }
     }
@@ -1375,6 +1410,7 @@ impl Audio {
                         self.sink.send(Event::Stopped);
                     }
                 }
+                Ok(AudioCmd::Output(prefs)) => self.prefs = prefs,
                 Ok(AudioCmd::Volume(v)) => {
                     self.volume = v;
                     if let Some(p) = &self.playback {
@@ -1407,7 +1443,7 @@ impl Audio {
         // Stop the old track before the new one opens the device.
         self.end();
         let meta = Meta::of(&prepared);
-        match Playback::start(prepared.source, self.volume) {
+        match Playback::start(prepared.source, self.volume, &self.prefs) {
             Ok(playback) => {
                 self.announce(&playback, &meta, false);
                 self.playback = Some(playback);
@@ -1464,7 +1500,12 @@ impl Audio {
                 channels: f.channels,
                 bits_per_sample: f.bits_per_sample,
             },
-            output: AudioOutput { device: o.device_name.clone(), device_rate: o.device_rate },
+            output: AudioOutput {
+                device: o.device_name.clone(),
+                device_rate: o.device_rate,
+                exclusive_bits: o.exclusive_bits,
+                exclusive_failed: o.exclusive_failed.clone(),
+            },
             gapless,
         }));
         let _ = self.core.send(Msg::NowAt { seq: self.seq, entry: meta.entry });

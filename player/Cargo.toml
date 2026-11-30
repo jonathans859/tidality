@@ -18,5 +18,11 @@ serde_json.workspace = true
 bytes.workspace = true
 stream-download.workspace = true
 
+# WASAPI exclusive mode, opt-in: cpal opens shared-mode streams only.
+[target.'cfg(target_os = "windows")'.dependencies]
+wasapi = "0.28"
+# Already in the tree through wasapi; named for the AUDCLNT_E_* codes.
+windows = { version = "0.62", features = ["Win32_Media_Audio"] }
+
 [dev-dependencies]
 rustls.workspace = true

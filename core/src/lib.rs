@@ -14,6 +14,7 @@ mod discover;
 pub mod links;
 mod session;
 mod settings;
+mod vault;
 
 pub use catalog::{
     AlbumItem, ArtistItem, CollectionKind, Container, Entry, Favorite, Listing, MixItem, Page, PageLink, PageRef,
@@ -27,9 +28,11 @@ pub use engine::{
     QueueRow, QueueView, TrackSource,
 };
 pub use tidality_player::queue::Repeat;
+pub use tidality_player::{ExclusiveFailure, OutputPrefs, output_devices};
 pub use quality::Quality;
 pub use session::{DeviceLogin, LoginKind, PlaybackInfo, Session, TrackSummary};
-pub use settings::Settings;
+pub use settings::{Settings, UpdateChannel};
+pub use vault::config_key;
 
 pub use tidlers::TidalError;
 

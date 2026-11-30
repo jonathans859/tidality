@@ -46,10 +46,7 @@ fn main() {
     tracing::info!("Tidality closed");
 }
 
-/// The doorbell's name for copies sharing `config_dir`: an FNV-1a hash of the path,
-/// lowercased, as Windows paths ignore case.
+/// The doorbell's name for copies sharing `config_dir`.
 fn door_name(config_dir: &std::path::Path) -> String {
-    let path = config_dir.to_string_lossy().to_lowercase();
-    let hash = path.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3));
-    format!("tidality-{hash:016x}")
+    format!("tidality-{}", tidality_core::config_key(config_dir))
 }

@@ -20,6 +20,25 @@ pub struct Settings {
     pub repeat: Repeat,
     /// The part of the collection shown last, which the window opens on.
     pub collection_kind: CollectionKind,
+    /// The output device's name; `None` for the system default.
+    pub output_device: Option<String>,
+    /// WASAPI exclusive mode (Windows): bit-perfect, but other programs on the device,
+    /// a screen reader too, go silent while a track plays.
+    pub exclusive: bool,
+    /// Look for a new version at each start.
+    pub check_for_updates: bool,
+    pub update_channel: UpdateChannel,
+}
+
+/// Which releases to update to.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UpdateChannel {
+    /// Numbered releases.
+    #[default]
+    Stable,
+    /// A build of every change, as it's made.
+    Development,
 }
 
 impl Default for Settings {
@@ -30,6 +49,11 @@ impl Default for Settings {
             shuffle: false,
             repeat: Repeat::Off,
             collection_kind: CollectionKind::Tracks,
+            output_device: None,
+            exclusive: false,
+            // On by default, also for settings files from before it existed.
+            check_for_updates: true,
+            update_channel: UpdateChannel::Stable,
         }
     }
 }
@@ -62,5 +86,8 @@ mod tests {
         let s: Settings = serde_json::from_str(r#"{"volume":0.2}"#).unwrap();
         assert_eq!(s.quality, Quality::HiResLossless);
         assert!((s.volume - 0.2).abs() < f32::EPSILON);
+        assert!(s.check_for_updates, "an older file leaves update checks on");
+        assert!(!s.exclusive);
+        assert_eq!(s.update_channel, UpdateChannel::Stable);
     }
 }

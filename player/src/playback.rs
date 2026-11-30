@@ -8,7 +8,8 @@
 //! The output stream opens at the track's own sample rate and channel count,
 //! so nothing in Tidality resamples. What the OS does with it is reported in
 //! [`OutputInfo`]: macOS (cpal sets the device's nominal rate) plays it as
-//! is; Windows shared mode converts to the device's mix format itself.
+//! is; Windows shared mode converts to the device's mix format itself, and
+//! exclusive mode (opt-in, see `exclusive`) runs the device at the track's rate.
 
 use std::{
     sync::{
@@ -42,7 +43,18 @@ pub struct OutputInfo {
     /// What Tidality opened the stream with.
     pub stream_rate: u32,
     pub stream_channels: u16,
+    /// Bits per sample the device runs at in exclusive mode; `None` in shared mode.
+    pub exclusive_bits: Option<u16>,
+    /// Exclusive mode was asked for and couldn't be had: why. Shared mode plays instead.
+    pub exclusive_failed: Option<ExclusiveFailure>,
 }
+
+/// Why exclusive mode couldn't be had. Only Windows has it.
+#[cfg(target_os = "windows")]
+pub use crate::exclusive::ExclusiveFailure;
+#[cfg(not(target_os = "windows"))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExclusiveFailure {}
 
 impl OutputInfo {
     /// Plain-text note on whether the OS resamples, for settings/status.
@@ -60,12 +72,32 @@ impl OutputInfo {
     }
 }
 
+/// Where and how to play.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct OutputPrefs {
+    /// The device's name, as [`output_devices`] lists it; `None` for the system default.
+    /// A device that isn't there falls back to the default.
+    pub device: Option<String>,
+    /// WASAPI exclusive mode (Windows only), falling back to shared mode.
+    pub exclusive: bool,
+}
+
+/// The names of the output devices there are now.
+pub fn output_devices() -> Vec<String> {
+    let Ok(devices) = cpal::default_host().output_devices() else { return Vec::new() };
+    devices.filter_map(|d| d.description().ok().map(|d| d.name().to_string())).collect()
+}
+
+fn device_name(device: &cpal::Device) -> String {
+    device.description().map(|d| d.name().to_string()).unwrap_or_else(|_| "unknown device".into())
+}
+
 /// No track change is waiting to be heard.
 const NO_BOUNDARY: u64 = u64::MAX;
 
-struct Shared {
+pub(crate) struct Shared {
     volume: AtomicU32,
-    paused: AtomicBool,
+    pub(crate) paused: AtomicBool,
     flush: AtomicBool,
     /// Frame in the track at which `track_start` was heard.
     base_frame: AtomicU64,
@@ -115,6 +147,124 @@ impl Default for Shared {
     }
 }
 
+impl Shared {
+    /// The output failed: [`Playback::error`] says so.
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    pub(crate) fn fail(&self, error: String) {
+        *self.error.lock().unwrap() = Some(error);
+    }
+}
+
+/// What the output pulls its samples from: the ring the decode thread fills, with
+/// priming, pausing, seeking and volume applied. cpal's callback and the exclusive-mode
+/// thread both call [`Renderer::render`].
+pub(crate) struct Renderer {
+    consumer: rtrb::Consumer<f32>,
+    shared: Arc<Shared>,
+    channels: usize,
+    prime_samples: usize,
+    priming: bool,
+    gain: f32,
+    ramp_left: u32,
+}
+
+impl Renderer {
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    pub(crate) fn shared(&self) -> Arc<Shared> {
+        self.shared.clone()
+    }
+
+    /// Fills `data` (interleaved, a whole number of frames) with what's to be heard next.
+    pub(crate) fn render(&mut self, data: &mut [f32]) {
+        let cb = &self.shared;
+        let channels = self.channels;
+        let consumer = &mut self.consumer;
+        if cb.flush.load(Ordering::Acquire) {
+            let n = consumer.slots();
+            if let Ok(chunk) = consumer.read_chunk(n) {
+                chunk.commit_all();
+            }
+            cb.base_frame.store(cb.seek_frame.load(Ordering::Relaxed), Ordering::Relaxed);
+            cb.track_start.store(0, Ordering::Relaxed);
+            cb.played.store(0, Ordering::Relaxed);
+            // Waiting for the network after a seek isn't an underrun.
+            cb.started.store(false, Ordering::Relaxed);
+            // Start the new position from silence, not with a click.
+            self.gain = 0.0;
+            self.ramp_left = RAMP_FRAMES;
+            cb.flushes.fetch_add(1, Ordering::Relaxed);
+            cb.flush.store(false, Ordering::Release);
+        }
+        if self.priming {
+            if consumer.slots() >= self.prime_samples || cb.decoder_done.load(Ordering::Acquire) {
+                self.priming = false;
+            } else {
+                data.fill(0.0);
+                return;
+            }
+        }
+        if cb.paused.load(Ordering::Relaxed) {
+            data.fill(0.0);
+            return;
+        }
+        let target = f32::from_bits(cb.volume.load(Ordering::Relaxed));
+        if (target - self.gain).abs() > f32::EPSILON && self.ramp_left == 0 {
+            self.ramp_left = RAMP_FRAMES;
+        }
+        let want = data.len() / channels * channels;
+        let avail = consumer.slots() / channels * channels;
+        let n = want.min(avail);
+        if let Ok(chunk) = consumer.read_chunk(n) {
+            let (a, b) = chunk.as_slices();
+            let mut i = 0;
+            while i < n {
+                if self.ramp_left > 0 {
+                    self.gain += (target - self.gain) / self.ramp_left as f32;
+                    self.ramp_left -= 1;
+                } else {
+                    self.gain = target;
+                }
+                for k in i..i + channels {
+                    let s = if k < a.len() { a[k] } else { b[k - a.len()] };
+                    data[k] = s * self.gain;
+                }
+                i += channels;
+            }
+            chunk.commit_all();
+        }
+        data[n..].fill(0.0);
+        if n > 0 {
+            cb.started.store(true, Ordering::Relaxed);
+        }
+        let played = cb.played.fetch_add((n / channels) as u64, Ordering::Relaxed) + (n / channels) as u64;
+        let boundary = cb.boundary.load(Ordering::Acquire);
+        if played >= boundary
+            && cb.boundary.compare_exchange(boundary, NO_BOUNDARY, Ordering::AcqRel, Ordering::Relaxed).is_ok()
+        {
+            // The next track is now being heard, from its first frame.
+            cb.base_frame.store(0, Ordering::Relaxed);
+            cb.track_start.store(boundary, Ordering::Relaxed);
+            cb.transitions.fetch_add(1, Ordering::Release);
+        }
+        if n < want {
+            if cb.decoder_done.load(Ordering::Acquire) {
+                if consumer.is_empty() {
+                    cb.finished.store(true, Ordering::Release);
+                }
+            } else if cb.started.load(Ordering::Relaxed) {
+                cb.underruns.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+}
+
+/// The open output stream. Dropping it stops the sound.
+enum Output {
+    Shared(#[allow(dead_code, reason = "held to keep it playing")] cpal::Stream),
+    #[cfg(target_os = "windows")]
+    Exclusive(#[allow(dead_code, reason = "held to keep it playing")] crate::exclusive::Stream),
+}
+
 #[derive(Debug, Clone)]
 struct TrackInfo {
     format: StreamFormat,
@@ -129,7 +279,7 @@ enum Command {
 pub struct Playback {
     shared: Arc<Shared>,
     commands: mpsc::Sender<Command>,
-    _stream: cpal::Stream,
+    _output: Output,
     decode_thread: Option<thread::JoinHandle<()>>,
     /// The track being heard.
     track: Mutex<TrackInfo>,
@@ -141,19 +291,21 @@ pub struct Playback {
 }
 
 impl Playback {
-    pub fn start(source: Box<dyn Source>, volume: f32) -> Result<Self, Error> {
+    /// Starts playing `source` where `prefs` say.
+    pub fn start(source: Box<dyn Source>, volume: f32, prefs: &OutputPrefs) -> Result<Self, Error> {
         let format = source.format().clone();
         let duration = source.duration_secs();
         let channels = format.channels as usize;
 
         let host = cpal::default_host();
-        let device = host
-            .default_output_device()
-            .ok_or_else(|| Error::Output("no output device".into()))?;
-        let device_name = device
-            .description()
-            .map(|d| d.name().to_string())
-            .unwrap_or_else(|_| "unknown device".into());
+        let chosen = prefs.device.as_deref().and_then(|name| {
+            host.output_devices().ok()?.find(|d| device_name(d) == name)
+        });
+        let device = match chosen {
+            Some(d) => d,
+            None => host.default_output_device().ok_or_else(|| Error::Output("no output device".into()))?,
+        };
+        let device_name = device_name(&device);
         let default = device.default_output_config().map_err(|e| Error::Output(e.to_string()))?;
         let output = OutputInfo {
             device_name,
@@ -162,112 +314,26 @@ impl Playback {
             device_sample_format: format!("{:?}", default.sample_format()),
             stream_rate: format.sample_rate,
             stream_channels: format.channels,
+            exclusive_bits: None,
+            exclusive_failed: None,
         };
 
         let capacity = ((format.sample_rate as f64 * RING_SECS) as usize).max(4096) * channels;
-        let (mut producer, mut consumer) = rtrb::RingBuffer::<f32>::new(capacity);
+        let (mut producer, consumer) = rtrb::RingBuffer::<f32>::new(capacity);
 
         let shared = Arc::new(Shared::default());
         shared.volume.store(volume.to_bits(), Ordering::Relaxed);
 
-        let cb = shared.clone();
-        let prime_samples = ((format.sample_rate as f64 * PRIME_SECS) as usize) * channels;
-        let mut priming = true;
-        let mut gain = volume;
-        let mut ramp_left = 0u32;
-        let stream = device
-            .build_output_stream(
-                cpal::StreamConfig {
-                    channels: format.channels,
-                    sample_rate: format.sample_rate,
-                    buffer_size: cpal::BufferSize::Default,
-                },
-                move |data: &mut [f32], _| {
-                    if cb.flush.load(Ordering::Acquire) {
-                        let n = consumer.slots();
-                        if let Ok(chunk) = consumer.read_chunk(n) {
-                            chunk.commit_all();
-                        }
-                        cb.base_frame.store(cb.seek_frame.load(Ordering::Relaxed), Ordering::Relaxed);
-                        cb.track_start.store(0, Ordering::Relaxed);
-                        cb.played.store(0, Ordering::Relaxed);
-                        // Waiting for the network after a seek isn't an underrun.
-                        cb.started.store(false, Ordering::Relaxed);
-                        // Start the new position from silence, not with a click.
-                        gain = 0.0;
-                        ramp_left = RAMP_FRAMES;
-                        cb.flushes.fetch_add(1, Ordering::Relaxed);
-                        cb.flush.store(false, Ordering::Release);
-                    }
-                    if priming {
-                        if consumer.slots() >= prime_samples || cb.decoder_done.load(Ordering::Acquire) {
-                            priming = false;
-                        } else {
-                            data.fill(0.0);
-                            return;
-                        }
-                    }
-                    if cb.paused.load(Ordering::Relaxed) {
-                        data.fill(0.0);
-                        return;
-                    }
-                    let target = f32::from_bits(cb.volume.load(Ordering::Relaxed));
-                    if (target - gain).abs() > f32::EPSILON && ramp_left == 0 {
-                        ramp_left = RAMP_FRAMES;
-                    }
-                    let want = data.len() / channels * channels;
-                    let avail = consumer.slots() / channels * channels;
-                    let n = want.min(avail);
-                    if let Ok(chunk) = consumer.read_chunk(n) {
-                        let (a, b) = chunk.as_slices();
-                        let mut i = 0;
-                        while i < n {
-                            if ramp_left > 0 {
-                                gain += (target - gain) / ramp_left as f32;
-                                ramp_left -= 1;
-                            } else {
-                                gain = target;
-                            }
-                            for k in i..i + channels {
-                                let s = if k < a.len() { a[k] } else { b[k - a.len()] };
-                                data[k] = s * gain;
-                            }
-                            i += channels;
-                        }
-                        chunk.commit_all();
-                    }
-                    data[n..].fill(0.0);
-                    if n > 0 {
-                        cb.started.store(true, Ordering::Relaxed);
-                    }
-                    let played = cb.played.fetch_add((n / channels) as u64, Ordering::Relaxed) + (n / channels) as u64;
-                    let boundary = cb.boundary.load(Ordering::Acquire);
-                    if played >= boundary
-                        && cb
-                            .boundary
-                            .compare_exchange(boundary, NO_BOUNDARY, Ordering::AcqRel, Ordering::Relaxed)
-                            .is_ok()
-                    {
-                        // The next track is now being heard, from its first frame.
-                        cb.base_frame.store(0, Ordering::Relaxed);
-                        cb.track_start.store(boundary, Ordering::Relaxed);
-                        cb.transitions.fetch_add(1, Ordering::Release);
-                    }
-                    if n < want {
-                        if cb.decoder_done.load(Ordering::Acquire) {
-                            if consumer.is_empty() {
-                                cb.finished.store(true, Ordering::Release);
-                            }
-                        } else if cb.started.load(Ordering::Relaxed) {
-                            cb.underruns.fetch_add(1, Ordering::Relaxed);
-                        }
-                    }
-                },
-                |e| eprintln!("output error: {e}"),
-                None,
-            )
-            .map_err(|e| Error::Output(e.to_string()))?;
-        stream.play().map_err(|e| Error::Output(e.to_string()))?;
+        let renderer = Renderer {
+            consumer,
+            shared: shared.clone(),
+            channels,
+            prime_samples: ((format.sample_rate as f64 * PRIME_SECS) as usize) * channels,
+            priming: true,
+            gain: volume,
+            ramp_left: 0,
+        };
+        let (out, output) = open_output(&device, &format, renderer, prefs.exclusive, output)?;
 
         let (tx, rx) = mpsc::channel();
         let dec = shared.clone();
@@ -284,7 +350,7 @@ impl Playback {
         Ok(Self {
             shared,
             commands: tx,
-            _stream: stream,
+            _output: out,
             decode_thread: Some(decode_thread),
             sample_rate: format.sample_rate,
             channels: format.channels,
@@ -389,6 +455,51 @@ impl Playback {
     pub fn error(&self) -> Option<String> {
         self.shared.error.lock().unwrap().clone()
     }
+}
+
+/// Opens the output, in exclusive mode if asked and possible, otherwise shared.
+fn open_output(
+    device: &cpal::Device,
+    format: &StreamFormat,
+    renderer: Renderer,
+    exclusive: bool,
+    #[allow(unused_mut)] mut output: OutputInfo,
+) -> Result<(Output, OutputInfo), Error> {
+    #[cfg(target_os = "windows")]
+    let renderer = if exclusive {
+        let name = output.device_name.clone();
+        match crate::exclusive::Stream::open(&name, format.sample_rate, format.channels, renderer) {
+            Ok((stream, bits)) => {
+                output.exclusive_bits = Some(bits);
+                output.device_rate = format.sample_rate;
+                output.device_channels = format.channels;
+                return Ok((Output::Exclusive(stream), output));
+            }
+            Err((failure, renderer)) => {
+                output.exclusive_failed = Some(failure);
+                renderer.ok_or_else(|| Error::Output("the exclusive-mode output thread failed".into()))?
+            }
+        }
+    } else {
+        renderer
+    };
+    #[cfg(not(target_os = "windows"))]
+    let _ = exclusive;
+    let mut renderer = renderer;
+    let stream = device
+        .build_output_stream(
+            cpal::StreamConfig {
+                channels: format.channels,
+                sample_rate: format.sample_rate,
+                buffer_size: cpal::BufferSize::Default,
+            },
+            move |data: &mut [f32], _| renderer.render(data),
+            |e| eprintln!("output error: {e}"),
+            None,
+        )
+        .map_err(|e| Error::Output(e.to_string()))?;
+    stream.play().map_err(|e| Error::Output(e.to_string()))?;
+    Ok((Output::Shared(stream), output))
 }
 
 impl Drop for Playback {

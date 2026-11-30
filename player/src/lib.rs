@@ -5,6 +5,8 @@
 
 mod dash;
 mod direct;
+#[cfg(target_os = "windows")]
+mod exclusive;
 pub mod fmp4;
 pub mod manifest;
 mod playback;
@@ -14,7 +16,7 @@ mod source;
 pub use dash::{DashSource, DashStats};
 pub use direct::DirectSource;
 pub use manifest::Manifest;
-pub use playback::{OutputInfo, Playback};
+pub use playback::{ExclusiveFailure, OutputInfo, OutputPrefs, Playback, output_devices};
 pub use source::{Source, StreamFormat};
 
 #[derive(Debug, thiserror::Error)]

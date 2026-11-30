@@ -37,7 +37,9 @@ tidality-spike <command>
                                makes a playlist \"Tidality test\", edits and deletes it.
   resolve <track-id> [--session S] [--dump DIR]
                                Request all four tiers and report what TIDAL returns.
+  devices                      List the output devices.
   play <track-id> <tier> [--session S] [--volume V] [--script SCRIPT] [--seconds N]
+       [--device NAME] [--exclusive]
                                Play LOW|HIGH|LOSSLESS|HI_RES_LOSSLESS.
                                SCRIPT: comma list of at_seconds:action, actions are
                                seek=SECS, fwd=SECS, back=SECS, pause, resume, stop.
@@ -407,7 +409,16 @@ async fn main() -> Result<()> {
             let volume: f32 = arg_value(&args, "--volume").map(|v| v.parse()).transpose()?.unwrap_or(0.3);
             let script = arg_value(&args, "--script").unwrap_or_default();
             let seconds: Option<u64> = arg_value(&args, "--seconds").map(|v| v.parse()).transpose()?;
-            play::run(&session, id, tier, volume, &script, seconds.map(Duration::from_secs)).await?;
+            let prefs = tidality_player::OutputPrefs {
+                device: arg_value(&args, "--device"),
+                exclusive: args.iter().any(|a| a == "--exclusive"),
+            };
+            play::run(&session, id, tier, volume, &prefs, &script, seconds.map(Duration::from_secs)).await?;
+        }
+        "devices" => {
+            for name in tidality_player::output_devices() {
+                println!("{name}");
+            }
         }
         _ => {
             print!("{USAGE}");

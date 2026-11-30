@@ -43,6 +43,7 @@ pub async fn run(
     id: u64,
     tier: Quality,
     volume: f32,
+    prefs: &tidality_player::OutputPrefs,
     script: &str,
     limit: Option<Duration>,
 ) -> Result<()> {
@@ -55,7 +56,7 @@ pub async fn run(
 
     let source = tidality_player::open_source(&manifest, reqwest::Client::new()).await?;
     let t_open = t0.elapsed();
-    let playback = Playback::start(source, volume)?;
+    let playback = Playback::start(source, volume, prefs)?;
     let out = playback.output();
     println!("Format: {}", playback.format().describe());
     println!(
@@ -64,6 +65,12 @@ pub async fn run(
         out.stream_rate, out.stream_channels
     );
     println!("{}", out.resampling_note());
+    if let Some(bits) = out.exclusive_bits {
+        println!("Exclusive mode, {bits} bits per sample");
+    }
+    if let Some(why) = &out.exclusive_failed {
+        println!("Exclusive mode failed ({why:?}), playing in shared mode");
+    }
     println!(
         "Duration: {}",
         playback.duration_secs().map(fmt_time).unwrap_or_else(|| "unknown".into())
