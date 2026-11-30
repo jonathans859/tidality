@@ -166,7 +166,7 @@ pub struct PlaylistResponse {
     #[serde(rename = "customImageUrl")]
     pub custom_image_url: Option<String>,
     #[serde(rename = "promotedArtists")]
-    pub promoted_artists: Vec<String>,
+    pub promoted_artists: Vec<serde_json::Value>,
     #[serde(rename = "lastItemAddedAt")]
     pub last_item_added_at: Option<String>,
 }

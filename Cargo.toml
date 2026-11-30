@@ -39,6 +39,8 @@ opt-level = "s"
 panic = "abort"
 
 # tidlers 0.6.0 with `default-features = false` on reqwest, so it no longer
-# pulls in aws-lc-rs. Remove once upstream makes TLS a feature choice.
+# pulls in aws-lc-rs, and with `PlaylistResponse::promoted_artists` read as JSON
+# values: TIDAL sends artist objects there, not strings, so every editorial playlist
+# failed to load. Remove once upstream has both.
 [patch.crates-io]
 tidlers = { path = "vendor/tidlers" }
