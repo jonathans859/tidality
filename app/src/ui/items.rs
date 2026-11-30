@@ -750,7 +750,7 @@ fn without_duplicates(ui: &Ui, choice: &PlaylistChoice, tracks: &[TrackItem], al
     let new: Vec<TrackItem> = tracks.iter().filter(|t| !there.contains(&t.id)).cloned().collect();
     let p = &choice.playlist;
     let again = |question: String| {
-        (wx_utils::ask(&ui.frame, question, s::PLAYLIST_TITLE, s::PLAYLIST_ADD_AGAIN, s::PLAYLIST_DONT_ADD) == Answer::Yes)
+        (add_to_playlist::ask(&ui.frame, &question, s::PLAYLIST_TITLE, s::PLAYLIST_ADD_AGAIN, s::PLAYLIST_DONT_ADD) == Answer::Yes)
             .then_some(())
     };
     match (tracks, new.is_empty()) {
@@ -758,7 +758,7 @@ fn without_duplicates(ui: &Ui, choice: &PlaylistChoice, tracks: &[TrackItem], al
         (_, true) => again(s::all_already_in(tracks.len(), p)).map(|()| all),
         _ => {
             let question = s::some_already_in(tracks.len() - new.len(), tracks.len(), p);
-            match wx_utils::ask(&ui.frame, question, s::PLAYLIST_TITLE, &s::add_only_new(new.len()), &s::add_all(tracks.len())) {
+            match add_to_playlist::ask(&ui.frame, &question, s::PLAYLIST_TITLE, &s::add_only_new(new.len()), &s::add_all(tracks.len())) {
                 Answer::Yes => Some(TrackSource::Tracks(new)),
                 Answer::No => Some(all),
                 Answer::Cancel => None,

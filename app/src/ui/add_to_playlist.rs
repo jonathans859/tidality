@@ -126,3 +126,35 @@ pub(super) fn show(
     let choices = Rc::try_unwrap(choices).map(RefCell::into_inner).unwrap_or_else(|rc| rc.borrow().clone());
     (chosen, choices)
 }
+
+/// A question with two buttons named for what they do, and Cancel: `wx_utils::ask`, but
+/// destroying the dialog once it's answered.
+pub(super) fn ask(parent: &Frame, message: &str, title: &str, yes: &str, no: &str) -> wx_utils::Answer {
+    let dialog = Dialog::builder(parent, title).build();
+    let label = StaticText::builder(&dialog).with_label(message).build();
+    let yes_button = Button::builder(&dialog).with_id(ID_YES).with_label(yes).build();
+    let no_button = Button::builder(&dialog).with_id(ID_NO).with_label(no).build();
+    let cancel_button = Button::builder(&dialog).with_id(ID_CANCEL).with_label(s::CANCEL).build();
+    dialog.set_escape_id(ID_CANCEL);
+    dialog.set_affirmative_id(ID_YES);
+    yes_button.set_default();
+    // wx ends the dialog by itself only for the affirmative and escape buttons.
+    no_button.on_click(move |_| dialog.end_modal(ID_NO));
+    let content = BoxSizer::builder(Orientation::Vertical).build();
+    content.add(&label, 0, SizerFlag::All, PAD);
+    let buttons = BoxSizer::builder(Orientation::Horizontal).build();
+    buttons.add_stretch_spacer(1);
+    for b in [&yes_button, &no_button, &cancel_button] {
+        buttons.add(b, 0, SizerFlag::All, PAD);
+    }
+    content.add_sizer(&buttons, 0, SizerFlag::Expand, 0);
+    dialog.set_sizer_and_fit(content, true);
+    dialog.centre();
+    let answer = match dialog.show_modal() {
+        ID_YES => wx_utils::Answer::Yes,
+        ID_NO => wx_utils::Answer::No,
+        _ => wx_utils::Answer::Cancel,
+    };
+    dialog.destroy();
+    answer
+}
