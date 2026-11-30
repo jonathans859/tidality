@@ -90,6 +90,10 @@ pub(super) fn show(
             let Some(i) = found_at(list.get_selection()) else { return };
             let mut all = choices.borrow_mut();
             remove(&all[i]);
+            let gone = all[i].found.len() as u32;
+            if let Some(n) = all[i].playlist.track_count.as_mut() {
+                *n = n.saturating_sub(gone);
+            }
             all[i].found.clear();
             list.set_string(i as u32 + 1, &s::playlist_choice(&all[i], tracks_count));
             let said = s::removed_from_playlist(&all[i].playlist);
