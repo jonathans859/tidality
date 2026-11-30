@@ -213,12 +213,16 @@ fn queued_item(ui: &Ui, st: &State) -> Option<Item> {
 /// What a command applies to: the track playing in the player view, the queue's selection
 /// while the queue has the focus, the results list's otherwise.
 pub(super) fn focused_item(ui: &Ui, st: &State) -> Option<Item> {
+    if ui.queue.has_focus() {
+        return queued_item(ui, st);
+    }
+    // The player view's other controls stand for the track playing.
     if st.player {
         let entry = st.queue.current?;
         let row = st.queue.rows.iter().find(|r| r.id == entry)?;
         return Some(Item::Queued { entry, track: row.track.clone() });
     }
-    if ui.queue.has_focus() { queued_item(ui, st) } else { listed_item(ui, st) }
+    listed_item(ui, st)
 }
 
 /// The playlist the results list shows, if it's one of the user's.

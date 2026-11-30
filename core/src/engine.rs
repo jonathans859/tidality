@@ -293,6 +293,8 @@ impl EventSink for std_mpsc::Sender<Event> {
 pub struct Engine {
     tx: mpsc::UnboundedSender<Msg>,
     thread: Option<JoinHandle<()>>,
+    /// Milliseconds into the track being heard, or `NO_POSITION`.
+    position_ms: Arc<AtomicU64>,
 }
 
 impl Engine {
@@ -300,6 +302,8 @@ impl Engine {
     pub fn start(config_dir: PathBuf, sink: Arc<dyn EventSink>) -> std::io::Result<Self> {
         let (tx, rx) = mpsc::unbounded_channel();
         let loop_tx = tx.clone();
+        let position_ms = Arc::new(AtomicU64::new(NO_POSITION));
+        let position = position_ms.clone();
         let thread = std::thread::Builder::new().name("engine".into()).spawn(move || {
             let rt = match tokio::runtime::Builder::new_multi_thread()
                 .worker_threads(2)
@@ -313,18 +317,24 @@ impl Engine {
                     return;
                 }
             };
-            let position = Arc::new(AtomicU64::new(NO_POSITION));
             let audio = AudioThread::spawn(sink.clone(), loop_tx.clone(), position.clone());
             rt.block_on(run(config_dir, sink, loop_tx, rx, audio.tx.clone(), position));
             // Playback (and with it any DASH download task) goes before the runtime.
             audio.stop();
             rt.shutdown_timeout(Duration::from_secs(1));
         })?;
-        Ok(Self { tx, thread: Some(thread) })
+        Ok(Self { tx, thread: Some(thread), position_ms })
     }
 
     pub fn send(&self, command: Command) {
         let _ = self.tx.send(Msg::Command(command));
+    }
+
+    /// Seconds into the track being heard, as of the audio thread's last tick (a tenth of a
+    /// second at most); `None` when nothing plays.
+    pub fn position_secs(&self) -> Option<f64> {
+        let ms = self.position_ms.load(Ordering::Relaxed);
+        (ms != NO_POSITION).then(|| ms as f64 / 1000.0)
     }
 }
 

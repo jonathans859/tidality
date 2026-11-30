@@ -14,6 +14,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 
@@ -27,6 +28,7 @@ use tidality_core::{
 };
 use ship_shape::UpdaterConfig;
 use wx_utils::global_hotkeys::GlobalHotkeys;
+use wxdragon::accessible::{AccObjectType, Accessible};
 use wxdragon::prelude::*;
 
 use crate::keymap::{Action, Keymap};
@@ -52,6 +54,11 @@ const VOLUME_STEP: i32 = 5;
 const VOLUME_STEP_LITTLE: i32 = 1;
 const SEEK_SHORT: f64 = 5.0;
 const SEEK_LONG: f64 = 30.0;
+/// How long a seek from the position slider stands in for the position, while the audio
+/// thread gets there.
+const SEEK_SETTLE: Duration = Duration::from_millis(1500);
+/// `EVENT_OBJECT_VALUECHANGE`.
+const VALUE_CHANGE: u32 = 0x800E;
 const PAD: i32 = 6;
 /// How often the channel is drained.
 const POLL_MS: i32 = 50;
@@ -207,6 +214,8 @@ struct Ui {
     play: Button,
     stop: Button,
     next: Button,
+    position_label: StaticText,
+    position: Slider,
     shuffle: CheckBox,
     repeat_label: StaticText,
     repeat: Choice,
@@ -262,6 +271,10 @@ struct State {
     player: bool,
     /// Where the focus goes back to when the lists come back.
     player_return: MainFocus,
+    /// Where the position slider last sent the track, and when.
+    seek_target: Option<(f64, Instant)>,
+    /// What the position slider reads out.
+    position_text: String,
     login: Login,
     results: Option<SearchResults>,
     /// Which kind of search result is shown.
@@ -395,6 +408,8 @@ fn build(
         view: View::Starting,
         player: false,
         player_return: MainFocus::Results,
+        seek_target: None,
+        position_text: String::new(),
         login: Login::Idle,
         results: None,
         kind: Kind::Tracks,
@@ -594,10 +609,74 @@ fn sync_player(ui: &Ui, st: &State) {
     }
 }
 
+/// Where the track is: seconds in, and its length.
+fn track_position(st: &State) -> Option<(f64, f64)> {
+    let total = st.now.as_ref()?.track.duration_secs as f64;
+    let secs = st.engine.as_ref()?.position_secs()?;
+    Some((secs, total))
+}
+
+/// Brings the position slider up to where the track is, unless a seek from it is still on
+/// its way. While it has the focus, only what it reads out changes: moving it raises a
+/// value change, and the screen reader would read the time every second.
+fn sync_position(ui: &Ui, st: &mut State) {
+    if st.seek_target.is_some_and(|(_, at)| at.elapsed() < SEEK_SETTLE) {
+        return;
+    }
+    let at = track_position(st);
+    show_position(ui, st, at, !ui.position.has_focus());
+}
+
+/// Puts `at` (seconds in, length) into the position slider's read-out, and with `moved` its
+/// thumb too.
+fn show_position(ui: &Ui, st: &mut State, at: Option<(f64, f64)>, moved: bool) {
+    let (text, value, max) = match at {
+        Some((secs, total)) => (s::slider_position(secs, total), secs as i32, (total as i32).max(1)),
+        None => (s::NOTHING_PLAYING_SPOKEN.to_owned(), 0, 1),
+    };
+    if text != st.position_text {
+        ui.position.set_accessibility_value(&text);
+        st.position_text = text;
+    }
+    if ui.position.max() != max {
+        ui.position.set_range(0, max);
+    }
+    if moved && ui.position.value() != value {
+        ui.position.set_value(value);
+    }
+}
+
+/// Seeks by `step` seconds from the position slider, and says where to through its value
+/// change. Quick presses add up from the last target, not from where the track has got to.
+fn seek_from_slider(ui: &Ui, state: &Rc<RefCell<State>>, step: f64) {
+    let mut st = state.borrow_mut();
+    let Some((secs, total)) = track_position(&st) else {
+        drop(st);
+        say(ui, s::NOTHING_PLAYING_SPOKEN, Some(Priority::High));
+        return;
+    };
+    let base = match st.seek_target {
+        Some((target, at)) if at.elapsed() < SEEK_SETTLE => target,
+        _ => secs,
+    };
+    // A second short of the end, so holding the key plays the end out rather than skipping.
+    let last = if total > 1.0 { total - 1.0 } else { f64::MAX };
+    let target = (base + step).clamp(0.0, last.max(0.0));
+    st.seek_target = Some((target, Instant::now()));
+    st.send(Command::SeekTo(target));
+    let before = ui.position.value();
+    show_position(ui, &mut st, Some((target, total)), true);
+    // Moving the thumb raises the value change; at the same second it doesn't move.
+    if ui.position.value() == before {
+        Accessible::notify_event(VALUE_CHANGE, &ui.position, AccObjectType::Client, 0);
+    }
+}
+
 /// Shows the player view, with the focus on Play/Pause.
 fn enter_player(ui: &Ui, st: &mut State) {
     st.player_return = MainFocus::of(ui);
     st.player = true;
+    sync_position(ui, st);
     apply_view_focusing(ui, st, Some(&ui.play));
 }
 
@@ -683,6 +762,11 @@ fn build_controls(frame: Frame) -> Ui {
     let stop = transport(s::PLAYER_STOP);
     let next = transport(s::PLAYER_NEXT);
     sizer.add_sizer(&buttons, 0, SizerFlag::Left | SizerFlag::Right, PAD);
+    let position_label = label(s::PLAYER_POSITION_LABEL);
+    // In seconds. It reads out "1:23 of 4:05" (show_position), and its keys seek as the
+    // player's do (on_key_down below).
+    let position = Slider::builder(&panel).with_value(0).with_min_value(0).with_max_value(1).build();
+    sizer.add(&position, 0, SizerFlag::All | SizerFlag::Expand, PAD);
     let shuffle = CheckBox::builder(&panel).with_label(s::PLAYER_SHUFFLE).build();
     sizer.add(&shuffle, 0, SizerFlag::All, PAD);
     let repeat_label = label(s::PLAYER_REPEAT_LABEL);
@@ -733,6 +817,8 @@ fn build_controls(frame: Frame) -> Ui {
         play,
         stop,
         next,
+        position_label,
+        position,
         shuffle,
         repeat_label,
         repeat,
@@ -756,7 +842,7 @@ fn apply_view_focusing(ui: &Ui, st: &State, focus: Option<&dyn WxWidget>) {
     let idle = login && st.login == Login::Idle;
     let link = login && matches!(st.login, Login::Browser | Login::Finishing | Login::Device);
     let paste = login && matches!(st.login, Login::Browser | Login::Finishing);
-    let pairs: [(&dyn WxWidget, bool); 32] = [
+    let pairs: [(&dyn WxWidget, bool); 34] = [
         (&ui.intro, idle),
         (&ui.login_browser, idle),
         (&ui.login_device, idle),
@@ -775,14 +861,16 @@ fn apply_view_focusing(ui: &Ui, st: &State, focus: Option<&dyn WxWidget>) {
         (&ui.kind, lists),
         (&ui.results_label, lists),
         (&ui.results, lists),
-        (&ui.queue_label, lists),
-        (ui.queue, lists),
+        (&ui.queue_label, main),
+        (ui.queue, main),
         (&ui.now_label, main),
         (&ui.now, main),
         (&ui.previous, player),
         (&ui.play, player),
         (&ui.stop, player),
         (&ui.next, player),
+        (&ui.position_label, player),
+        (&ui.position, player),
         (&ui.shuffle, player),
         (&ui.repeat_label, player),
         (&ui.repeat, player),
@@ -1215,6 +1303,48 @@ fn bind(ui: Ui, state: &Rc<RefCell<State>>) {
         });
     }
     {
+        // The position slider's keys seek as Shift+arrows do, and say where to.
+        let state = state.clone();
+        ui.position.on_key_down(move |event| {
+            if let WindowEventData::Keyboard(key) = &event
+                && !key.control_down()
+                && !key.alt_down()
+                && !key.shift_down()
+            {
+                let step = match key.get_key_code() {
+                    Some(WXK_RIGHT | WXK_UP | WXK_NUMPAD_RIGHT | WXK_NUMPAD_UP) => Some(SEEK_SHORT),
+                    Some(WXK_LEFT | WXK_DOWN | WXK_NUMPAD_LEFT | WXK_NUMPAD_DOWN) => Some(-SEEK_SHORT),
+                    Some(WXK_PAGEUP | WXK_NUMPAD_PAGEUP) => Some(SEEK_LONG),
+                    Some(WXK_PAGEDOWN | WXK_NUMPAD_PAGEDOWN) => Some(-SEEK_LONG),
+                    Some(WXK_HOME | WXK_NUMPAD_HOME) => Some(f64::NEG_INFINITY),
+                    // The end would skip the track; Next does that.
+                    Some(WXK_END | WXK_NUMPAD_END) => Some(0.0),
+                    _ => None,
+                };
+                if let Some(step) = step {
+                    key.event.skip(false);
+                    if step != 0.0 {
+                        seek_from_slider(&ui, &state, step);
+                    }
+                    return;
+                }
+            }
+            event.skip(true);
+        });
+    }
+    {
+        // Dragging with the mouse; the keys don't get here.
+        let state = state.clone();
+        ui.position.on_slider(move |event| {
+            let target = f64::from(event.get_value().max(0));
+            let mut st = state.borrow_mut();
+            if st.now.is_some() {
+                st.seek_target = Some((target, Instant::now()));
+                st.send(Command::SeekTo(target));
+            }
+        });
+    }
+    {
         let state = state.clone();
         ui.volume.on_slider(move |event| {
             let v = event.get_value().clamp(0, 100) as f32 / 100.0;
@@ -1338,12 +1468,13 @@ fn player_view_action(ui: &Ui, state: &Rc<RefCell<State>>, action: Action) -> bo
             true
         }
         Action::GoToQueue => {
-            // Chosen before the focus arrives, so the row is read once.
+            // The queue is in the player view too. Chosen before the focus arrives, so the
+            // row is read once.
             if let Some(id) = st.queue.current {
                 ui.queue.select(Some(&id));
             }
-            leave_player(ui, &mut st, Some(ui.queue));
-            false
+            ui.queue.set_focus();
+            true
         }
         Action::GoToSearch => {
             leave_player(ui, &mut st, Some(&ui.search));
@@ -1407,6 +1538,11 @@ fn poll(ui: Ui, state: &Rc<RefCell<State>>, rx: Receiver<Incoming>) -> &'static 
                     state.borrow_mut().update_found = Some(version);
                 }
             }
+        }
+        if let Ok(mut st) = state.try_borrow_mut()
+            && st.player
+        {
+            sync_position(&ui, &mut st);
         }
         if state.borrow().update_quit.load(Ordering::Relaxed) {
             // The updater's installer waits for Tidality to close.

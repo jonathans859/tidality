@@ -199,6 +199,7 @@ pub const PLAYER_REPEAT_LABEL: &str = "R&epeat:";
 /// In `Repeat` order: off, all, one.
 pub const PLAYER_REPEATS: [&str; 3] = ["Off", "The whole queue", "This track"];
 pub const PLAYER_VOLUME_LABEL: &str = "V&olume:";
+pub const PLAYER_POSITION_LABEL: &str = "Pos&ition:";
 pub const READY: &str = "Ready.";
 pub const SEARCHING: &str = "Searching\u{2026}";
 pub const NOT_YET_SEARCHED: &str = "Type in the search field and press Enter.";
@@ -658,11 +659,11 @@ pub fn now_playing_text(n: &NowPlaying, paused: bool) -> String {
     lines.join("\n")
 }
 
-/// The content check's result, one line. Shown, never spoken.
+/// The quality check's result, one line. Shown, never spoken.
 pub fn inspection_line(i: &Inspection) -> String {
     let found = i.findings();
     if found.is_empty() {
-        return "Content check: nothing suspicious.".to_owned();
+        return "Quality check: nothing suspicious.".to_owned();
     }
     let parts: Vec<String> = found
         .iter()
@@ -678,7 +679,7 @@ pub fn inspection_line(i: &Inspection) -> String {
             }
         })
         .collect();
-    format!("Content check: {}.", parts.join("; "))
+    format!("Quality check: {}.", parts.join("; "))
 }
 
 /// A cutoff to the nearest half kilohertz: the analysis isn't finer than that.
@@ -712,6 +713,11 @@ pub fn position(secs: f64, total: Option<f64>) -> String {
         Some(t) => format!("{at} of {}.", duration(t.max(0.0) as u64)),
         None => format!("{at}."),
     }
+}
+
+/// What the position slider reads out: "1:23 of 4:05".
+pub fn slider_position(secs: f64, total: f64) -> String {
+    format!("{} of {}", duration(secs.max(0.0) as u64), duration(total.max(0.0) as u64))
 }
 
 pub fn quality_set(q: Quality) -> String {
