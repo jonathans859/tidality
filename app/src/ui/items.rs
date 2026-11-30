@@ -65,8 +65,11 @@ fn later(ui: &Ui, state: &Rc<RefCell<State>>, job: Later) {
                 Box::leak(Box::new(Deferred { timer: Box::leak(Box::new(Timer::new(&ui.frame))), jobs: RefCell::default() }));
             let (ui, state) = (*ui, state.clone());
             deferred.timer.on_tick(move |_| {
-                // Taken one at a time: a job's modal loop may let the next one in.
-                while let Some(job) = deferred.jobs.borrow_mut().pop_front() {
+                // Taken one at a time: a job's modal loop may let the next one in, so the
+                // queue mustn't stay borrowed while a job runs.
+                loop {
+                    let job = deferred.jobs.borrow_mut().pop_front();
+                    let Some(job) = job else { break };
                     run(&ui, &state, job);
                 }
             });
