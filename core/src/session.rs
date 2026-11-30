@@ -186,7 +186,6 @@ impl Session {
         Ok(refreshed)
     }
 
-    /// Subscription type and the highest sound quality it allows.
     /// Any GET as JSON, for the spike's look at endpoints before they're used.
     pub async fn get_json(&self, path: &str, v2: bool, params: &[(&str, String)]) -> Result<serde_json::Value, TidalError> {
         self.client.get_any_json(path, v2, params).await
@@ -205,23 +204,12 @@ impl Session {
         }
     }
 
-    /// Makes an empty playlist folder at the top, for the spike's folder test. Returns its id.
-    #[doc(hidden)]
-    pub async fn test_create_folder(&self, name: &str, parent: Option<&str>) -> Result<String, TidalError> {
-        Ok(self.client.create_folder(name, parent.map(str::to_owned)).await?.data.id)
-    }
-
-    /// Removes a playlist folder made by [`Self::test_create_folder`].
-    #[doc(hidden)]
-    pub async fn test_remove_folder(&self, id: &str) -> Result<(), TidalError> {
-        self.client.remove_folder(id).await
-    }
-
     /// Any OpenAPI v2 GET as JSON, likewise.
     pub async fn get_openapi_json(&self, path: &str, params: &[(&str, &str)]) -> Result<serde_json::Value, TidalError> {
         self.client.openapi_get_path(path, params).await
     }
 
+    /// Subscription type and the highest sound quality it allows.
     pub async fn subscription(&self) -> Result<(String, String), TidalError> {
         let s = self.client.subscription().await?;
         Ok((s.subscription.subscription_type, s.highest_sound_quality))

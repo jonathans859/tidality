@@ -140,17 +140,27 @@ impl Session {
 
     /// The user's own playlists (v1, which names the creator).
     pub async fn own_playlists(&self) -> Result<Vec<PlaylistItem>, TidalError> {
+        Ok(self.own_playlists_stamped().await?.into_iter().map(|(p, _)| p).collect())
+    }
+
+    /// The user's own playlists, each with a stamp that changes whenever the playlist does
+    /// (its last change and length), to tell whether what's known of its tracks still holds.
+    pub(crate) async fn own_playlists_stamped(&self) -> Result<Vec<(PlaylistItem, String)>, TidalError> {
         let me = self.user_id();
         let mut out = Vec::new();
         let mut offset = 0;
         loop {
             let page = self.client.list_playlists_page(PAGE, offset).await?;
             let got = page.items.len() as u32;
-            out.extend(page.items.into_iter().filter(|p| Some(p.creator.id) == me).map(|p| PlaylistItem {
-                uuid: p.uuid,
-                title: p.title,
-                track_count: u32::try_from(p.number_of_tracks).ok(),
-                owned: true,
+            out.extend(page.items.into_iter().filter(|p| Some(p.creator.id) == me).map(|p| {
+                let stamp = format!("{} {}", p.last_updated, p.number_of_tracks);
+                let item = PlaylistItem {
+                    uuid: p.uuid,
+                    title: p.title,
+                    track_count: u32::try_from(p.number_of_tracks).ok(),
+                    owned: true,
+                };
+                (item, stamp)
             }));
             offset += got;
             // The response has no total: a short page is the last.
@@ -214,6 +224,44 @@ impl Session {
         }
         self.client.remove_items_from_playlist_with_etag(uuid, vec![index], None, None, &at.etag).await?;
         Ok(true)
+    }
+
+    /// Makes an empty playlist folder at the top: TIDAL's folders don't nest.
+    pub async fn create_folder(&self, name: &str) -> Result<FolderItem, TidalError> {
+        let made = self.client.create_folder(name, None).await?;
+        Ok(FolderItem { id: made.data.id, name: made.data.name, count: 0 })
+    }
+
+    pub async fn rename_folder(&self, id: &str, name: &str) -> Result<(), TidalError> {
+        let params = [("trn", format!("trn:folder:{id}")), ("name", name.to_owned())];
+        self.client.put_any_v2("/my-collection/playlists/folders/rename", &params).await.map(drop)
+    }
+
+    /// Moves playlists into a folder, or with `None` out of their folder to the top.
+    pub async fn move_to_folder(&self, playlists: &[String], folder: Option<&str>) -> Result<(), TidalError> {
+        let trns: Vec<String> = playlists.iter().map(|uuid| format!("trn:playlist:{uuid}")).collect();
+        let params = [("folderId", folder.unwrap_or("root").to_owned()), ("trns", trns.join(","))];
+        self.client.put_any_v2("/my-collection/playlists/folders/move", &params).await.map(drop)
+    }
+
+    pub async fn remove_folder(&self, id: &str) -> Result<(), TidalError> {
+        self.client.remove_folder(id).await
+    }
+
+    /// Removes a folder after moving its playlists to the top: removed with the folder,
+    /// they would still exist but drop out of the user's playlists. Returns how many moved.
+    pub async fn delete_folder(&self, id: &str) -> Result<usize, TidalError> {
+        let inside: Vec<String> = self
+            .playlist_folder(id)
+            .await?
+            .into_iter()
+            .filter_map(|e| if let Entry::Playlist(p) = e { Some(p.uuid) } else { None })
+            .collect();
+        if !inside.is_empty() {
+            self.move_to_folder(&inside, None).await?;
+        }
+        self.remove_folder(id).await?;
+        Ok(inside.len())
     }
 
     pub async fn delete_playlist(&self, uuid: &str) -> Result<(), TidalError> {

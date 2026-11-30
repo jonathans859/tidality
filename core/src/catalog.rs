@@ -103,6 +103,15 @@ pub struct FolderItem {
     pub count: u32,
 }
 
+/// One of the user's playlists, offered to add tracks to, with where the tracks being
+/// added are in it already.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlaylistChoice {
+    pub playlist: PlaylistItem,
+    /// (position in the playlist, track id) of each copy found, in playlist order.
+    pub found: Vec<(usize, u64)>,
+}
+
 /// One row of a section.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Entry {

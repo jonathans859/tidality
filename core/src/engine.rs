@@ -10,6 +10,7 @@
 //! player decodes it straight after the current track, with no gap, when the two share a
 //! sample rate and channel count, and opens a new output for it otherwise.
 
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -25,8 +26,8 @@ use tokio::sync::{RwLock, Semaphore, mpsc};
 use crate::vault::Vault;
 
 use crate::catalog::{
-    CollectionKind, Container, Entry, Favorite, Listing, Page, PageRef, PlaylistItem, RadioSeed, SearchResults, Section,
-    TrackItem,
+    CollectionKind, Container, Entry, Favorite, FolderItem, Listing, Page, PageRef, PlaylistChoice, PlaylistItem, RadioSeed,
+    SearchResults, Section, TrackItem,
 };
 use crate::discover::Resolved;
 use crate::links::Link;
@@ -90,8 +91,20 @@ pub enum Command {
     OpenCollection { request: u64, kind: CollectionKind },
     /// Adds to or removes from the collection. Answered by [`Event::FavoriteSet`].
     SetFavorite { item: Favorite, on: bool },
-    /// Lists the user's own playlists. Answered by [`Event::OwnPlaylists`].
-    ListOwnPlaylists,
+    /// Lists the user's own playlists, and with `check`, where those tracks are in them
+    /// already. Answered by [`Event::OwnPlaylists`].
+    ListOwnPlaylists { check: Option<TrackSource> },
+    /// Takes tracks out of one of the user's playlists, by position as
+    /// [`PlaylistChoice::found`] has them. Answered by [`Event::RemovedTracks`].
+    RemoveTracksFromPlaylist { playlist: PlaylistItem, found: Vec<(usize, u64)> },
+    /// Answered by [`Event::FoldersChanged`], like the three below.
+    /// Then moves `playlists` into it.
+    CreateFolder { name: String, playlists: Vec<PlaylistItem> },
+    RenameFolder { folder: FolderItem, name: String },
+    /// Its playlists move to the top first.
+    DeleteFolder(FolderItem),
+    /// Into `to`, or with `None` out of their folder to the top.
+    MoveToFolder { playlists: Vec<PlaylistItem>, to: Option<FolderItem> },
     /// Adds tracks to the end of one of the user's playlists. Answered by
     /// [`Event::AddedToPlaylist`].
     AddToPlaylist { playlist: PlaylistItem, tracks: TrackSource },
@@ -207,6 +220,16 @@ pub struct QueueView {
 
 /// Why something failed. `detail` strings come from libraries and are for logs and
 /// error messages, not for building sentences around.
+/// A change to the user's playlist folders, done.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FolderChange {
+    Created { folder: FolderItem, playlists: Vec<PlaylistItem> },
+    Renamed { folder: FolderItem, name: String },
+    /// `moved`: its playlists, now at the top.
+    Deleted { folder: FolderItem, moved: usize },
+    Moved { playlists: Vec<PlaylistItem>, to: Option<FolderItem> },
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Failure {
     /// The credentials file is unreadable or couldn't be written.
@@ -259,7 +282,11 @@ pub enum Event {
     Lyrics { track: TrackItem, lyrics: Option<String> },
     CollectionOpened { request: u64, kind: CollectionKind, listing: Listing },
     FavoriteSet { item: Favorite, on: bool },
-    OwnPlaylists(Vec<PlaylistItem>),
+    /// `tracks`: what `check` stood for, resolved (empty without one).
+    OwnPlaylists { choices: Vec<PlaylistChoice>, tracks: Vec<TrackItem> },
+    /// Tracks left a playlist; `positions` as they were, highest first.
+    RemovedTracks { playlist: PlaylistItem, positions: Vec<usize> },
+    FoldersChanged(FolderChange),
     /// `count` tracks went to the end of `playlist`, which now has `length`.
     AddedToPlaylist { playlist: PlaylistItem, count: usize, length: u64 },
     PlaylistCreated(PlaylistItem),
@@ -388,6 +415,10 @@ enum Msg {
 }
 
 /// State shared with the engine's tasks.
+/// The tracks of the user's playlists as last read, by uuid: the stamp from
+/// `own_playlists_stamped`, and (position, track id) of each track.
+type PlaylistContents = HashMap<String, (String, Vec<(usize, u64)>)>;
+
 struct Shared {
     dir: PathBuf,
     sink: Arc<dyn EventSink>,
@@ -397,6 +428,7 @@ struct Shared {
     play_seq: AtomicU64,
     audio: std_mpsc::Sender<AudioCmd>,
     tx: mpsc::UnboundedSender<Msg>,
+    contents: std::sync::Mutex<PlaylistContents>,
 }
 
 impl Shared {
@@ -485,6 +517,7 @@ async fn run(
         play_seq: AtomicU64::new(0),
         audio,
         tx,
+        contents: std::sync::Mutex::new(HashMap::new()),
     });
     let mut core = Core {
         shared,
@@ -819,22 +852,73 @@ impl Core {
                     }
                 });
             }
-            Command::ListOwnPlaylists => {
+            Command::ListOwnPlaylists { check } => {
                 let Some(session) = self.session.clone() else { return };
                 let shared = self.shared.clone();
                 tokio::spawn(async move {
-                    let result = async {
-                        let s = fresh(&shared, &session).await?;
-                        let _permit = shared.throttle.acquire().await;
-                        s.own_playlists().await.map_err(|e| e.to_string())
-                    }
-                    .await;
-                    match result {
-                        Ok(playlists) => shared.emit(Event::OwnPlaylists(playlists)),
+                    match own_playlists_with(&shared, &session, check).await {
+                        Ok((choices, tracks)) => shared.emit(Event::OwnPlaylists { choices, tracks }),
                         Err(e) => shared.fail(Failure::Open(e)),
                     }
                 });
             }
+            Command::RemoveTracksFromPlaylist { playlist, mut found } => {
+                let Some(session) = self.session.clone() else { return };
+                let shared = self.shared.clone();
+                tokio::spawn(async move {
+                    // Highest first, so the positions still to go don't shift.
+                    found.sort_unstable_by_key(|f| std::cmp::Reverse(f.0));
+                    let mut positions = Vec::new();
+                    let mut failure = None;
+                    for (index, track) in found {
+                        let result = async {
+                            let s = fresh(&shared, &session).await?;
+                            let _permit = shared.throttle.acquire().await;
+                            s.remove_from_playlist(&playlist.uuid, index as u64, track).await.map_err(|e| e.to_string())
+                        }
+                        .await;
+                        match result {
+                            Ok(true) => positions.push(index),
+                            Ok(false) => {
+                                failure = Some(Failure::PlaylistChanged { playlist: playlist.clone() });
+                                break;
+                            }
+                            Err(e) => {
+                                failure = Some(Failure::Collection(e));
+                                break;
+                            }
+                        }
+                    }
+                    if !positions.is_empty() {
+                        shared.emit(Event::RemovedTracks { playlist, positions });
+                    }
+                    if let Some(f) = failure {
+                        shared.fail(f);
+                    }
+                });
+            }
+            Command::CreateFolder { name, playlists } => self.folder_write(move |s| {
+                Box::pin(async move {
+                    let folder = s.create_folder(&name).await?;
+                    if !playlists.is_empty() {
+                        let uuids: Vec<String> = playlists.iter().map(|p| p.uuid.clone()).collect();
+                        s.move_to_folder(&uuids, Some(&folder.id)).await?;
+                    }
+                    Ok(FolderChange::Created { folder, playlists })
+                })
+            }),
+            Command::RenameFolder { folder, name } => self.folder_write(move |s| {
+                Box::pin(async move { s.rename_folder(&folder.id, &name).await.map(|()| FolderChange::Renamed { folder, name }) })
+            }),
+            Command::DeleteFolder(folder) => self.folder_write(move |s| {
+                Box::pin(async move { s.delete_folder(&folder.id).await.map(|moved| FolderChange::Deleted { folder, moved }) })
+            }),
+            Command::MoveToFolder { playlists, to } => self.folder_write(move |s| {
+                Box::pin(async move {
+                    let uuids: Vec<String> = playlists.iter().map(|p| p.uuid.clone()).collect();
+                    s.move_to_folder(&uuids, to.as_ref().map(|f| f.id.as_str())).await.map(|()| FolderChange::Moved { playlists, to })
+                })
+            }),
             Command::AddToPlaylist { playlist, tracks } => {
                 let Some(session) = self.session.clone() else { return };
                 let shared = self.shared.clone();
@@ -1184,6 +1268,29 @@ impl Core {
         self.shared.emit(Event::LoggedIn(account));
     }
 
+    /// Runs one change to the playlist folders and reports it.
+    fn folder_write<F>(&self, work: F)
+    where
+        F: for<'a> FnOnce(&'a Session) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<FolderChange, crate::TidalError>> + Send + 'a>>
+            + Send
+            + 'static,
+    {
+        let Some(session) = self.session.clone() else { return };
+        let shared = self.shared.clone();
+        tokio::spawn(async move {
+            let result = async {
+                let s = fresh(&shared, &session).await?;
+                let _permit = shared.throttle.acquire().await;
+                work(&s).await.map_err(|e| e.to_string())
+            }
+            .await;
+            match result {
+                Ok(change) => shared.emit(Event::FoldersChanged(change)),
+                Err(e) => shared.fail(Failure::Collection(e)),
+            }
+        });
+    }
+
     fn save_settings(&self) {
         if let Err(e) = self.settings.save(&self.shared.dir) {
             self.shared.fail(Failure::Settings(e.to_string()));
@@ -1215,6 +1322,48 @@ async fn add_to_playlist(shared: &Shared, session: &RwLock<Session>, playlist: P
         Ok(length) => shared.emit(Event::AddedToPlaylist { playlist, count: ids.len(), length }),
         Err(e) => shared.fail(Failure::Collection(e)),
     }
+}
+
+/// The user's own playlists, and with `check`, where its tracks are in each. A playlist's
+/// tracks are read once and kept until its stamp changes, one request per page at a time.
+async fn own_playlists_with(
+    shared: &Shared,
+    session: &RwLock<Session>,
+    check: Option<TrackSource>,
+) -> Result<(Vec<PlaylistChoice>, Vec<TrackItem>), String> {
+    let tracks = match check {
+        None => Vec::new(),
+        Some(TrackSource::Tracks(t)) => t,
+        Some(TrackSource::Container(c)) => container_tracks(shared, session, &c).await?,
+    };
+    let wanted: HashSet<u64> = tracks.iter().map(|t| t.id).collect();
+    let s = fresh(shared, session).await?;
+    let stamped = {
+        let _permit = shared.throttle.acquire().await;
+        s.own_playlists_stamped().await.map_err(|e| e.to_string())?
+    };
+    let mut choices = Vec::with_capacity(stamped.len());
+    for (playlist, stamp) in stamped {
+        let found = if wanted.is_empty() {
+            Vec::new()
+        } else {
+            let known = shared.contents.lock().unwrap().get(&playlist.uuid).filter(|(st, _)| *st == stamp).map(|(_, c)| c.clone());
+            let contents = match known {
+                Some(c) => c,
+                None => {
+                    let _permit = shared.throttle.acquire().await;
+                    let (in_it, positions) =
+                        s.container_tracks_at(&Container::Playlist(playlist.clone())).await.map_err(|e| e.to_string())?;
+                    let contents: Vec<(usize, u64)> = positions.into_iter().zip(in_it.iter().map(|t| t.id)).collect();
+                    shared.contents.lock().unwrap().insert(playlist.uuid.clone(), (stamp, contents.clone()));
+                    contents
+                }
+            };
+            contents.into_iter().filter(|(_, id)| wanted.contains(id)).collect()
+        };
+        choices.push(PlaylistChoice { playlist, found });
+    }
+    Ok((choices, tracks))
 }
 
 async fn fresh<'a>(

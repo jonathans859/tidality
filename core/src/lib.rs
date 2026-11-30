@@ -16,15 +16,15 @@ mod session;
 mod settings;
 mod vault;
 
-pub use catalog::{FolderItem,
-    AlbumItem, ArtistItem, CollectionKind, Container, Entry, Favorite, Listing, MixItem, Page, PageLink, PageRef,
-    PlaylistItem, RadioSeed, SearchResults, Section, TrackItem,
+pub use catalog::{
+    AlbumItem, ArtistItem, CollectionKind, Container, Entry, Favorite, FolderItem, Listing, MixItem, Page, PageLink,
+    PageRef, PlaylistChoice, PlaylistItem, RadioSeed, SearchResults, Section, TrackItem,
 };
 pub use discover::Resolved;
 pub use links::Link;
 pub use credentials::{ClientPair, Credentials};
 pub use engine::{
-    Account, AudioFormat, AudioOutput, Command, Engine, Event, EventSink, Failure, NowPlaying, PlayFailure,
+    Account, AudioFormat, AudioOutput, Command, Engine, Event, EventSink, Failure, FolderChange, NowPlaying, PlayFailure,
     QueueRow, QueueView, TrackSource,
 };
 pub use tidality_player::queue::Repeat;

@@ -6,6 +6,16 @@ use crate::{
 impl TidalClient {
     /// A GET of any v1 (or, with `v2`, v2) endpoint as JSON, with the country code and
     /// `params`: for endpoints this crate has no call or model for. (Tidality's addition.)
+    /// A v2 PUT with query parameters, for collection writes this crate has no call for
+    /// (moving playlists between folders, renaming a folder). Returns the body as text.
+    pub async fn put_any_v2(&self, path: impl Into<String>, params: &[(&str, String)]) -> Result<String, TidalError> {
+        let mut request = self.request(reqwest::Method::PUT, path).with_country_code();
+        for (key, value) in params {
+            request = request.with_param(*key, value.clone());
+        }
+        request.with_base_url(crate::urls::API_V2_LOCATION).send_raw().await
+    }
+
     pub async fn get_any_json(
         &self,
         path: impl Into<String>,

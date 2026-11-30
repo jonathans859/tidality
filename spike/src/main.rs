@@ -391,39 +391,61 @@ async fn main() -> Result<()> {
             // Writes to the account: an empty folder at the top. Remove it with folder-remove.
             let session = open_session(&args).await?;
             let name = args.get(1).context("folder-make <name>")?;
-            println!("{}", session.test_create_folder(name, None).await?);
+            println!("{}", session.create_folder(name).await?.id);
         }
         "folder-remove" => {
             let session = open_session(&args).await?;
-            session.test_remove_folder(args.get(1).context("folder-remove <id>")?).await?;
+            session.remove_folder(args.get(1).context("folder-remove <id>")?).await?;
             println!("removed");
         }
         "folder-test" => {
-            // Writes to the account: two empty folders, one inside the other, read and removed again.
-            use tidality_core::{CollectionKind, Entry, FolderItem, Listing, PageRef};
+            // Writes to the account, with a playlist and a folder of its own, both removed again:
+            // move the playlist in, list, rename, then remove the folder with it inside.
+            use tidality_core::{CollectionKind, Entry, Listing, PageRef};
             let session = open_session(&args).await?;
-            let outer = session.test_create_folder("Tidality test", None).await?;
-            let inner = session.test_create_folder("Inner", Some(&outer)).await;
+            let playlist = session.create_playlist("Tidality test").await?;
+            let folder = session.create_folder("Tidality test").await?;
+            println!("made playlist {} and folder {}", playlist.uuid, folder.id);
+            async fn top(session: &tidality_core::Session) -> Result<(Vec<tidality_core::FolderItem>, Vec<tidality_core::PlaylistItem>)> {
+                match session.collection(CollectionKind::Playlists).await? {
+                    Listing::Playlists { folders, playlists } => Ok((folders, playlists)),
+                    _ => bail!("not a playlist listing"),
+                }
+            }
             let run = async {
-                let inner = inner?;
-                if let Listing::Playlists { folders, playlists } = session.collection(CollectionKind::Playlists).await? {
-                    println!("top: folders {:?}, {} playlists", folders, playlists.len());
-                }
-                let page = session.page(&PageRef::Folder(FolderItem { id: outer.clone(), name: "Tidality test".into(), count: 1 })).await?;
-                for section in &page.sections {
-                    for e in &section.entries {
-                        if let Entry::Folder(f) = e { println!("inside {:?}: folder {:?}", section.title, f) } else { println!("inside: {e:?}") }
-                    }
-                }
-                let empty = session.page(&PageRef::Folder(FolderItem { id: inner.clone(), name: "Inner".into(), count: 0 })).await?;
-                println!("inner page sections: {}", empty.sections.len());
-                session.test_remove_folder(&inner).await?;
+                session.move_to_folder(std::slice::from_ref(&playlist.uuid), Some(&folder.id)).await?;
+                let page = session.page(&PageRef::Folder(folder.clone())).await?;
+                let inside: Vec<String> = page.sections.iter().flat_map(|s| &s.entries).map(|e| match e {
+                    Entry::Playlist(p) => format!("playlist {} ({:?} tracks, owned {})", p.title, p.track_count, p.owned),
+                    other => format!("{other:?}"),
+                }).collect();
+                println!("inside the folder: {inside:?}");
+                let (folders, playlists) = top(&session).await?;
+                println!("top: folders {:?}; test playlist at the top: {}", folders.iter().map(|f| (&f.name, f.count)).collect::<Vec<_>>(), playlists.iter().any(|p| p.uuid == playlist.uuid));
+                session.rename_folder(&folder.id, "Tidality test 2").await?;
+                let (folders, _) = top(&session).await?;
+                println!("after renaming: {:?}", folders.iter().map(|f| &f.name).collect::<Vec<_>>());
+                session.move_to_folder(std::slice::from_ref(&playlist.uuid), None).await?;
+                let (folders, playlists) = top(&session).await?;
+                println!("moved back out: folder count {:?}, at the top: {}", folders.iter().map(|f| f.count).collect::<Vec<_>>(), playlists.iter().any(|p| p.uuid == playlist.uuid));
+                session.move_to_folder(std::slice::from_ref(&playlist.uuid), Some(&folder.id)).await?;
+                session.remove_folder(&folder.id).await?;
+                let (folders, playlists) = top(&session).await?;
+                let own = session.own_playlists().await?;
+                println!(
+                    "removed the folder with the playlist inside: folders left {}, playlist at the top {}, playlist still among own playlists {}",
+                    folders.len(),
+                    playlists.iter().any(|p| p.uuid == playlist.uuid),
+                    own.iter().any(|p| p.uuid == playlist.uuid)
+                );
                 anyhow::Ok(())
             }
             .await;
-            session.test_remove_folder(&outer).await?;
-            if let Listing::Playlists { folders, .. } = session.collection(CollectionKind::Playlists).await? {
-                println!("after removing: folders {folders:?}");
+            // Clean up whatever is left, whatever happened.
+            let _ = session.remove_folder(&folder.id).await;
+            match session.delete_playlist(&playlist.uuid).await {
+                Ok(()) => println!("test playlist deleted"),
+                Err(e) => println!("deleting the test playlist: {e}"),
             }
             run?;
         }
