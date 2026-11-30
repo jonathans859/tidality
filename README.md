@@ -2,7 +2,17 @@
 
 A lightweight, screen-reader-accessible TIDAL desktop client for Windows and macOS, written in Rust.
 
-Status: **Phase 4 (discovery)**. The app logs in, opens on your collection, searches tracks, albums, artists and playlists, browses TIDAL's Home and Explore pages, artist pages, mixes and radio, opens tidal.com links, and plays through a queue at up to Hi-Res, gaplessly where the format allows. It edits your collection and playlists. Shortcuts can be changed, a few work from any program, and media keys work. Settings, packaging and updates come next.
+Status: **Phase 5 (settings, packaging, updates)**. The app logs in, opens on your collection, searches tracks, albums, artists and playlists, browses TIDAL's Home and Explore pages, artist pages, mixes and radio, opens tidal.com links, and plays through a queue at up to Hi-Res, gaplessly where the format allows. It edits your collection and playlists. Shortcuts can be changed, a few work from any program, and media keys work. It picks an output device, offers WASAPI exclusive mode on Windows, keeps its login in the system's credential store, comes as an installer, a portable zip and a macOS disk image, and updates itself. A player view with buttons comes next.
+
+## Downloading
+
+[Releases](https://github.com/jonathans859/tidality/releases) have:
+
+- `tidality_setup.exe`: the Windows installer. It installs for your user account only, so it needs no administrator rights, into `%LOCALAPPDATA%\Programs\Tidality`, with a Start menu entry. Its option *Open tidal:// links with Tidality* (on by default) makes `tidal://` links, such as tidal.com's "Open in app", open in Tidality instead of the TIDAL app; uninstalling removes that again.
+- `tidality.zip`: the same program to run from any folder. It keeps its settings beside itself.
+- `tidality.dmg`: the macOS app, for Apple Silicon Macs. Drag Tidality to Applications. It registers for `tidal://` links.
+
+**Updates.** At start, Tidality checks for a newer version without saying anything, and offers it once no dialog or menu is open; *Tidality, Check for updates…* checks out loud. An update installs the way Tidality was installed (installer, zip or disk image), only if its signature matches the key built into Tidality, then restarts it and says the new version. *Settings* can turn the check off, or switch to *Development builds*, one for every change to the code (the rolling ["latest" pre-release](https://github.com/jonathans859/tidality/releases/tag/latest)).
 
 ## Layout
 
@@ -31,7 +41,7 @@ The first build compiles wxWidgets from source, which takes several minutes; lat
 4. wxDragon's bindings need `libclang.dll`. Install LLVM, or extract `libclang.dll` from the `libclang` Python wheel, and set the user environment variable `LIBCLANG_PATH` to its folder.
 5. `cargo build --release`
 
-`.cargo/config.toml` links the C/C++ runtime statically, so the exe runs without the Visual C++ Redistributable. `app/app.manifest` is embedded by `app/build.rs`; without it the exe dies before `main` (wxWidgets needs Common Controls 6).
+`.cargo/config.toml` links the C/C++ runtime statically, so the exe runs without the Visual C++ Redistributable. `app/build.rs` embeds a manifest (through shipfitter); without it the exe dies before `main`, as wxWidgets needs Common Controls 6. It also embeds the version and the commit, which the updater's development channel goes by.
 
 ### macOS
 
@@ -39,11 +49,25 @@ The first build compiles wxWidgets from source, which takes several minutes; lat
 2. Install Rust with [rustup](https://rustup.rs), and CMake (for example `brew install cmake`).
 3. `cargo build --release`
 
-The app is `target/release/tidality` (`.exe` on Windows). Not yet built or tried on macOS.
+The app is `target/release/tidality` (`.exe` on Windows). On macOS it is built only by the release workflow so far, and not yet tried.
+
+### Packaging
+
+`cargo xtask package` builds the release and puts what a release publishes into `target/dist`: `tidality.zip` and `tidality_setup.exe` on Windows (Inno Setup is downloaded the first time, from `installer/tidality.iss`), `tidality.dmg` on macOS. With `MINISIGN_KEY` (the secret key's text) and `MINISIGN_PASSWORD` set, each gets a `.minisig` signature; the updater installs nothing without one that matches `PUBLIC_KEY` in `app/src/updates.rs`.
+
+`cargo xtask keygen <folder>` makes a new key pair, with the secret key and its password as files in that folder. Keep them out of the repository. A new key means changing `PUBLIC_KEY`, and copies with the old key then can't update to builds signed with the new one.
+
+On macOS, the disk image is signed with a Developer ID and notarized when `MACOS_CERTIFICATE_P12_BASE64`, `MACOS_CERTIFICATE_PASSWORD` and the App Store Connect key variables are set (see shipfitter); otherwise the app only has an ad hoc signature.
+
+### Releases
+
+`.github/workflows/release.yml` builds and signs both platforms on GitHub. A pushed tag `v1.2.0` (it must match the version in `Cargo.toml`) publishes a release with every commit since the last one as its notes. Every push to `main` replaces the "latest" pre-release, which the development channel offers. It needs the repository secrets `MINISIGN_KEY` and `MINISIGN_PASSWORD`, and optionally `DEVID_P12`, `DEVID_P12_PASSWORD`, `ASC_KEY_ID`, `ASC_ISSUER_ID` and `ASC_KEY_P8` for signing and notarizing on macOS.
 
 ## Using the app
 
-**Where it keeps its files.** A copy run from a folder of its own (as `target/release` is) keeps its settings, login and log beside the exe, so the folder can be moved as a whole. Set the environment variable `TIDALITY_CONFIG_DIR` to use another folder, for example `%APPDATA%\Tidality`, where the spike keeps its login: the app picks that up.
+**Where it keeps its files.** Installed with the installer, or as the macOS app, Tidality keeps its settings and log in `%APPDATA%\Tidality` or `~/Library/Application Support/Tidality`. A copy run from a folder of its own (the zip, or `target/release`) keeps them beside the exe, so the folder can be moved as a whole. The environment variable `TIDALITY_CONFIG_DIR` overrides both.
+
+The login's tokens go into Windows' Credential Manager or the macOS keychain, under "Tidality", one entry for each settings folder; `session.json` keeps the rest of the login without them. A `session.json` from an older version, or from the spike, still holding its tokens has them moved over at the next start. *Log out* deletes both.
 
 **First start.** With no client credentials yet, Tidality offers to save the ones that come with the tidlers library to `credentials.json` (see below). Then it asks you to log in:
 
@@ -62,6 +86,7 @@ The app is `target/release/tidality` (`.exe` on Windows). Not yet built or tried
 | Ctrl+H | Home: TIDAL's page for you (mixes, recommendations, recently played) |
 | Ctrl+E | Explore: genres, moods, decades, new music |
 | Ctrl+N | New releases from the artists you follow |
+| Ctrl+Comma | Settings (not changeable) |
 | Enter on a result | Play the list from this track on, or open an album, playlist, mix, artist page or section |
 | Shift+Enter on a result | Add it to the end of the queue (a whole album or playlist too) |
 | Ctrl+Enter on a result | Play it next |
@@ -106,7 +131,14 @@ Tidality doesn't ask TIDAL whether every search result is in your collection, so
 
 Home's sections have no *Show all…* yet: TIDAL serves those lists from an API the tidlers library doesn't reach.
 
-**Links.** Paste a tidal.com link (`https://tidal.com/browse/album/…`, `listen.tidal.com`, a `…/u` share link, or `tidal://`) into the search field and press Enter to open the track, album, artist, playlist or mix. Starting Tidality with a link as its argument does the same. Only one Tidality runs at a time for each settings folder: starting it again brings the running one to the front, handing it the link if there is one. Tidality doesn't register itself for tidal.com links yet; that comes with the installer.
+**Links.** Paste a tidal.com link (`https://tidal.com/browse/album/…`, `listen.tidal.com`, a `…/u` share link, or `tidal://`) into the search field and press Enter to open the track, album, artist, playlist or mix. Starting Tidality with a link as its argument does the same. Only one Tidality runs at a time for each settings folder: starting it again brings the running one to the front, handing it the link if there is one. The installer can make `tidal://` links open in Tidality (see *Downloading*); the macOS app registers for them, though macOS may keep sending them to the TIDAL app if that is installed too.
+
+**Settings** (*Tidality, Settings…*, Ctrl+Comma):
+
+- *Output device*: where the sound goes, the system default unless you choose one. A chosen device that isn't connected is listed as "(not connected)", and the default plays meanwhile.
+- *Exclusive mode* (Windows only): Tidality takes the device for itself while a track plays, so the sound reaches it bit-perfect at the track's own rate and bit depth, without Windows' mixer. Everything else on that device goes silent meanwhile, **your screen reader too**, so choose a device your screen reader doesn't speak on, or leave it off. Pausing lets the device go, so a pause is enough to hear the screen reader again. Bit-perfect needs Tidality's volume at 100%. When the device won't do it (another program has it exclusively, its properties forbid it, or it can't play the track's format), Tidality says why once and plays in shared mode. *Now playing* shows "exclusive mode, 24-bit" while it's on.
+- Output changes take effect from the next track.
+- *Check for updates at startup* and *Update channel*: see *Downloading*.
 
 **The queue** sits between the results and *Now playing*. Its current track starts with "Playing:", "Paused:" or "Stopped:". Rows change without being read out again; track changes are spoken. When the next track has the same sample rate and channels, it is lined up 20 seconds before the end and follows without a gap; otherwise there is a short break while the output reopens. The queue isn't kept when Tidality closes yet. *Queue, Clear the queue* empties it, except for a track that is playing.
 
@@ -135,7 +167,7 @@ The binary is `target/release/tidality-spike`. Run it with no arguments for the 
 5. `tidality-spike page explore`, `page home`, `page artist <id>`, `radio track <id>` and `link "<tidal.com link>"` show what the discovery code reads, without changing anything.
 6. `tidality-spike play <id> HI_RES_LOSSLESS --volume 0.2 --script "10:fwd=30,20:back=5,30:seek=120,40:stop"` plays the track with scripted seeks, reporting position, seek times and underruns.
 
-The spike and, for now, the app keep the login (tokens included) as plain files in the config folder. Moving them to the system credential store is planned.
+The spike keeps the login, tokens included, as a plain file in the config folder. The app moves the tokens into the system credential store the first time it starts with that folder.
 
 ## Testing the DASH remux
 
