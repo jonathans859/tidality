@@ -577,8 +577,11 @@ fn menu_bar(keymap: &Keymap) -> MenuBar {
     add(&view, Action::GoToExplore, ItemKind::Normal);
     add(&view, Action::GoToReleases, ItemKind::Normal);
     view.append_separator();
+    // Check items, ticked by `fill_list`, not radio items: wx sends no command for a radio
+    // item that's already checked, so its key couldn't go back to that kind's list from an
+    // album opened from it, or from lyrics matches.
     for kind in Kind::ALL {
-        add(&view, kind.action(), ItemKind::Radio);
+        add(&view, kind.action(), ItemKind::Check);
     }
     view.append_separator();
     add(&view, Action::GoBack, ItemKind::Normal);
@@ -2234,7 +2237,11 @@ fn fill_list(ui: &Ui, st: &mut State) {
     let kind = shown_kind(st);
     ui.kind.set_selection(kind.index() as u32);
     if let Some(bar) = ui.frame.get_menu_bar() {
-        bar.check_item(action_id(kind.action()), true);
+        // None while lyrics matches are shown: no kind applies to them.
+        let applies = kind_shown(st);
+        for k in Kind::ALL {
+            bar.check_item(action_id(k.action()), applies && k == kind);
+        }
     }
     let (label, rows, items): (String, Vec<String>, bool) = match &st.top().screen {
         Screen::Search => {
