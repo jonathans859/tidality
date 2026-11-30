@@ -27,17 +27,43 @@ type Download = StreamDownload<MemoryStorageProvider>;
 struct HttpMediaSource {
     inner: Mutex<Download>,
     len: Option<u64>,
+    /// Set while at or past the end, where reads give nothing. stream-download isn't asked
+    /// to go there: it treats the end as a place not yet downloaded and waits until the
+    /// download reaches it. Symphonia's FLAC seek starts with a look at the length that
+    /// way, so every seek before the download finished took seconds.
+    past_end: Option<u64>,
 }
 
 impl Read for HttpMediaSource {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.past_end.is_some() {
+            return Ok(0);
+        }
         self.inner.get_mut().unwrap().read(buf)
     }
 }
 
 impl Seek for HttpMediaSource {
     fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
-        self.inner.get_mut().unwrap().seek(pos)
+        let inner = self.inner.get_mut().unwrap();
+        let Some(len) = self.len else { return inner.seek(pos) };
+        let target = match pos {
+            SeekFrom::Start(at) => Some(at),
+            SeekFrom::End(delta) => len.checked_add_signed(delta),
+            SeekFrom::Current(delta) => match self.past_end {
+                Some(at) => at.checked_add_signed(delta),
+                None => inner.stream_position()?.checked_add_signed(delta),
+            },
+        };
+        let Some(target) = target else {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "seek before the start"));
+        };
+        if target >= len {
+            self.past_end = Some(target);
+            return Ok(target);
+        }
+        self.past_end = None;
+        inner.seek(SeekFrom::Start(target))
     }
 }
 
@@ -89,7 +115,7 @@ impl DirectSource {
         // Probing reads from the network; keep it off the async workers.
         tokio::task::spawn_blocking(move || {
             let mss = MediaSourceStream::new(
-                Box::new(HttpMediaSource { inner: Mutex::new(download), len }),
+                Box::new(HttpMediaSource { inner: Mutex::new(download), len, past_end: None }),
                 MediaSourceStreamOptions::default(),
             );
             Self::from_stream(mss, &hint)
