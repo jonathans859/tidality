@@ -323,6 +323,9 @@ struct State {
     update_quit: Arc<AtomicBool>,
     /// The last reason exclusive mode failed, said once rather than with every track.
     exclusive_said: Option<ExclusiveFailure>,
+    /// A text window to open (title, text) once the event that brought it is handled.
+    text_window: Option<(String, String)>,
+    text_timer: Option<&'static Timer<Frame>>,
 }
 
 impl State {
@@ -441,15 +444,20 @@ fn build(
         update_found: None,
         update_quit: Arc::new(AtomicBool::new(false)),
         exclusive_said: None,
+        text_window: None,
+        text_timer: None,
     }));
 
     bind(ui, &state);
     let timer = poll(ui, &state, rx);
+    let text_timer = text_window_timer(ui, &state);
+    state.borrow_mut().text_timer = Some(text_timer);
     {
         let state = state.clone();
         ui.frame.on_close(move |event| {
             // A leaked timer firing during teardown would touch destroyed widgets.
             timer.stop();
+            text_timer.stop();
             let mut st = state.borrow_mut();
             st.hotkeys = None;
             st.media = None;
@@ -1602,6 +1610,28 @@ fn poll(ui: Ui, state: &Rc<RefCell<State>>, rx: Receiver<Incoming>) -> &'static 
     timer
 }
 
+/// Opens `State::text_window` from a timer of its own. Opened while the poll timer handles an
+/// event, the window's modal loop would hold that handler: events would wait, and wxDragon
+/// would log every tick it skips.
+fn text_window_timer(ui: Ui, state: &Rc<RefCell<State>>) -> &'static Timer<Frame> {
+    let timer: &'static Timer<Frame> = Box::leak(Box::new(Timer::new(&ui.frame)));
+    let state = state.clone();
+    timer.on_tick(move |_| {
+        let window = state.borrow_mut().text_window.take();
+        if let Some((title, text)) = window {
+            wx_utils::show_text(&ui.frame, &title, &text);
+        }
+    });
+    timer
+}
+
+fn show_text_later(st: &mut State, title: String, text: String) {
+    st.text_window = Some((title, text));
+    if let Some(timer) = st.text_timer {
+        timer.start(1, true);
+    }
+}
+
 fn handle(ui: &Ui, state: &Rc<RefCell<State>>, event: CoreEvent) {
     tracing::debug!("event {event:?}");
     match event {
@@ -1800,7 +1830,7 @@ fn handle(ui: &Ui, state: &Rc<RefCell<State>>, event: CoreEvent) {
             say(ui, &summary, Some(Priority::Low));
         }
         CoreEvent::Lyrics { track, lyrics } => match lyrics {
-            Some(text) => wx_utils::show_text(&ui.frame, &s::lyrics_title(&track), &text),
+            Some(text) => show_text_later(&mut state.borrow_mut(), s::lyrics_title(&track), text),
             None => say(ui, s::NO_LYRICS, Some(Priority::Medium)),
         },
         CoreEvent::CollectionOpened { kind, listing, .. } => items::collection_opened(ui, state, kind, listing),

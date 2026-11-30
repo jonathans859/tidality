@@ -390,6 +390,13 @@ pub fn collection_opening(kind: CollectionKind) -> &'static str {
     }
 }
 
+pub fn playlists_opened(folders: usize, playlists: usize) -> String {
+    if folders == 0 {
+        return collection_opened(CollectionKind::Playlists, playlists);
+    }
+    format!("Your playlists: {}, {}.", count_of(folders, "folder", "folders"), count_of(playlists, "playlist", "playlists"))
+}
+
 pub fn collection_opened(kind: CollectionKind, n: usize) -> String {
     match kind {
         CollectionKind::Tracks => format!("Your tracks: {}.", count_of(n, "track", "tracks")),

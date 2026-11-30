@@ -736,7 +736,10 @@ pub(super) fn collection_opened(ui: &Ui, state: &Rc<RefCell<State>>, kind: Colle
         }
     };
     st.favorites.extend(known);
-    let summary = s::collection_opened(kind, listing.len());
+    let summary = match &listing {
+        Listing::Playlists { folders, playlists } => s::playlists_opened(folders.len(), playlists.len()),
+        _ => s::collection_opened(kind, listing.len()),
+    };
     st.collection.insert(kind, listing);
     if !shows_collection(&st, kind) {
         return;
