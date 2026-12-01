@@ -614,6 +614,9 @@ pub const NOT_A_LINK: &str =
     "Tidality can open tidal.com links to tracks, albums, artists, playlists and mixes, but not this.";
 pub const NO_RADIO: &str = "Radio starts from a track or an artist.";
 pub const CANT_QUEUE_PAGE: &str = "This opens a page; it has no tracks of its own.";
+pub const LINK_COPIED: &str = "Link copied.";
+pub const LINK_COPY_FAILED: &str = "The link couldn't be copied.";
+pub const NO_LINK: &str = "Folders and pages have no link to copy.";
 
 pub fn page_label(title: &str) -> String {
     format!("&{}:", literal(title))

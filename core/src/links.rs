@@ -10,6 +10,19 @@ pub enum Link {
     Mix(String),
 }
 
+impl Link {
+    /// The tidal.com address, as TIDAL's apps and web player open it.
+    pub fn url(&self) -> String {
+        match self {
+            Link::Track(id) => format!("https://tidal.com/browse/track/{id}"),
+            Link::Album(id) => format!("https://tidal.com/browse/album/{id}"),
+            Link::Artist(id) => format!("https://tidal.com/browse/artist/{id}"),
+            Link::Playlist(uuid) => format!("https://tidal.com/browse/playlist/{uuid}"),
+            Link::Mix(id) => format!("https://tidal.com/browse/mix/{id}"),
+        }
+    }
+}
+
 /// Reads `https://tidal.com/browse/album/123`, `https://listen.tidal.com/track/456`,
 /// `https://tidal.com/track/456/u`, `tidal://playlist/<uuid>` and the like. `None` for
 /// anything else, videos included.
@@ -86,6 +99,19 @@ mod tests {
             Some(Link::Playlist("34c543c9-bb74-4b79-91a8-feb6d815f43c".into()))
         );
         assert_eq!(parse("tidal://mix/001801b882804f47fd00b4ac1be3a2"), Some(Link::Mix("001801b882804f47fd00b4ac1be3a2".into())));
+    }
+
+    #[test]
+    fn addresses_read_back() {
+        for link in [
+            Link::Track(77724039),
+            Link::Album(77724036),
+            Link::Artist(4236852),
+            Link::Playlist("34c543c9-bb74-4b79-91a8-feb6d815f43c".into()),
+            Link::Mix("001801b882804f47fd00b4ac1be3a2".into()),
+        ] {
+            assert_eq!(parse(&link.url()), Some(link));
+        }
     }
 
     #[test]

@@ -112,6 +112,7 @@ The login's tokens go into Windows' Credential Manager or the macOS keychain, un
 | Ctrl+Shift+R | Go to the selected item's artist page (with several artists, a menu to choose) |
 | Ctrl+Shift+M | Radio: a mix of tracks like the selected track or artist |
 | Ctrl+Y | Lyrics of the selected track (in the player view, of the track playing) |
+| Ctrl+Shift+C | Copy the tidal.com link of the selected track, album, artist, playlist or mix |
 | Delete on a result | In your collection, take it out; in one of your playlists, take the track out of it |
 | Applications key or Shift+F10 | The context menu of the selected result or queue track |
 
@@ -124,7 +125,7 @@ In the search field, the keys it edits with (Ctrl+Left, Shift+Right, Home…) st
 
 Changes are saved to `shortcuts.json` beside the settings, as differences from the defaults. Media keys (play/pause, next, previous, stop) work too, and Windows' media flyout shows the track.
 
-**The collection and context menus.** Tidality opens on your TIDAL collection, on the part you looked at last. A search puts its results over it, and Backspace goes back to it; so does Alt+Home, from anywhere. The *Show* box and Ctrl+1 to Ctrl+4 switch whichever of the two you're in. Each part of the collection is loaded when first shown and kept until it changes; F5 loads it again, for changes made in another app. The context menu of a result or queue track has what can be done with it: play or open it, play it next, queue it, add it to or take it out of your collection, add it to a playlist, take it out of the playlist you are in (your own playlists only), go to its album or artist, start a radio from it, read its lyrics. The commands that are in the menus too work on the queue's selection while the queue has the focus, and on the results' otherwise.
+**The collection and context menus.** Tidality opens on your TIDAL collection, on the part you looked at last. A search puts its results over it, and Backspace goes back to it; so does Alt+Home, from anywhere. The *Show* box and Ctrl+1 to Ctrl+4 switch whichever of the two you're in. Each part of the collection is loaded when first shown and kept until it changes; F5 loads it again, for changes made in another app. The context menu of a result or queue track has what can be done with it: play or open it, play it next, queue it, add it to or take it out of your collection, add it to a playlist, take it out of the playlist you are in (your own playlists only), go to its album or artist, start a radio from it, read its lyrics, copy its link. The commands that are in the menus too work on the queue's selection while the queue has the focus, and on the results' otherwise.
 
 **Playlist folders.** *Playlists* in your collection lists your folders first, as "Folder: Name – 3 items", then the playlists outside folders, newest first as TIDAL orders them. Enter on a folder opens it; Backspace goes back. The context menu there has *New folder…*; on a folder, *Rename folder…* and *Delete folder…* (Delete too); on a playlist, *Move to folder…*, which offers the other folders, the top level when it's in one, and a new folder. Deleting a folder asks first and moves its playlists to the top level, so none is lost. TIDAL's folders don't nest.
 
@@ -144,7 +145,7 @@ Tidality doesn't ask TIDAL whether every search result is in your collection, so
 
 Home's sections have no *Show all…* yet: TIDAL serves those lists from an API the tidlers library doesn't reach.
 
-**Links.** Paste a tidal.com link (`https://tidal.com/browse/album/…`, `listen.tidal.com`, a `…/u` share link, or `tidal://`) into the search field and press Enter to open the track, album, artist, playlist or mix. Starting Tidality with a link as its argument does the same. Only one Tidality runs at a time for each settings folder: starting it again brings the running one to the front, handing it the link if there is one. The installer can make `tidal://` links open in Tidality (see *Downloading*); the macOS app registers for them, though macOS may keep sending them to the TIDAL app if that is installed too.
+**Links.** Paste a tidal.com link (`https://tidal.com/browse/album/…`, `listen.tidal.com`, a `…/u` share link, or `tidal://`) into the search field and press Enter to open the track, album, artist, playlist or mix. *Copy link* (Ctrl+Shift+C, *View, Copy link*, or the context menu) puts the selected item's link on the clipboard as `https://tidal.com/browse/…`, which TIDAL's apps and web player open. Starting Tidality with a link as its argument does the same. Only one Tidality runs at a time for each settings folder: starting it again brings the running one to the front, handing it the link if there is one. The installer can make `tidal://` links open in Tidality (see *Downloading*); the macOS app registers for them, though macOS may keep sending them to the TIDAL app if that is installed too.
 
 **Settings** (*Tidality, Settings…*, Ctrl+Comma):
 
@@ -222,7 +223,6 @@ Nothing here is scheduled; each would be a phase of its own, picked when it's wa
 
 - **Playlist editing:** reorder the tracks of your own playlists, and delete a playlist.
 - **Sort and filter** the lists.
-- **Copy link** to a track, album, artist or playlist.
 - **Credits:** who wrote, produced and played on a track.
 - **Playback reporting:** find out whether Tidality can tell TIDAL what you play, so it counts in your history and recommendations.
 - **Speaking from the background:** announcements for NVDA while Tidality isn't the window in front (prism bindings, perhaps).

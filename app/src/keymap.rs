@@ -60,6 +60,7 @@ pub enum Action {
     PlayerView,
     Lyrics,
     SearchLyrics,
+    CopyLink,
 }
 
 /// Which tab of the dialog, and which keymap.
@@ -76,7 +77,7 @@ impl Scope {
 }
 
 impl Action {
-    pub const ALL: [Action; 38] = [
+    pub const ALL: [Action; 39] = [
         Action::PlayPause,
         Action::Stop,
         Action::Next,
@@ -116,6 +117,7 @@ impl Action {
         Action::PlayerView,
         Action::Lyrics,
         Action::SearchLyrics,
+        Action::CopyLink,
     ];
 
     /// Those that can work from other programs: playback only.
@@ -175,6 +177,7 @@ impl Action {
             Action::PlayerView => "player_view",
             Action::Lyrics => "lyrics",
             Action::SearchLyrics => "search_lyrics",
+            Action::CopyLink => "copy_link",
         }
     }
 
@@ -224,6 +227,7 @@ impl Action {
             Action::PlayerView => "Pla&yer view",
             Action::Lyrics => "&Lyrics",
             Action::SearchLyrics => "Search by lyri&cs",
+            Action::CopyLink => "Copy lin&k",
         }
     }
 
@@ -266,6 +270,7 @@ impl Action {
             Action::PlayerView => "Show the player's buttons instead of the lists, or the lists again",
             Action::Lyrics => "The words of the selected track, or of the playing one in the player view",
             Action::SearchLyrics => "Go to the search field, set to find tracks from a line of their lyrics",
+            Action::CopyLink => "Copy the tidal.com address of the selected track, album, artist, playlist or mix",
         }
     }
 
@@ -326,6 +331,7 @@ impl Action {
                 Action::PlayerView => "Ctrl+B",
                 Action::Lyrics => "Ctrl+Y",
                 Action::SearchLyrics => "Ctrl+Shift+F",
+                Action::CopyLink => "Ctrl+Shift+C",
             },
             // Ctrl+Alt+Shift: NVDA and JAWS use Ctrl+Alt+arrows for tables.
             Scope::Global => match self {

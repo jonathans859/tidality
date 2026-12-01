@@ -591,6 +591,7 @@ fn menu_bar(keymap: &Keymap) -> MenuBar {
     add(&view, Action::GoToArtist, ItemKind::Normal);
     add(&view, Action::Radio, ItemKind::Normal);
     add(&view, Action::Lyrics, ItemKind::Normal);
+    add(&view, Action::CopyLink, ItemKind::Normal);
 
 
     MenuBar::builder()
@@ -1558,6 +1559,7 @@ fn act(ui: &Ui, state: &Rc<RefCell<State>>, action: Action) {
         | Action::GoToReleases
         | Action::Radio
         | Action::Lyrics
+        | Action::CopyLink
         | Action::RefreshCollection => {}
         // Handled in `player_view_action`.
         Action::PlayerView => {}

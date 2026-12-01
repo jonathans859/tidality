@@ -7,8 +7,8 @@ use std::rc::Rc;
 
 use live_region::Priority;
 use tidality_core::{
-    AlbumItem, ArtistItem, CollectionKind, Command, Container, Entry, Favorite, FolderChange, FolderItem, Listing, MixItem,
-    PageLink, PageRef, PlaylistChoice, PlaylistItem, RadioSeed, TrackItem, TrackSource,
+    AlbumItem, ArtistItem, CollectionKind, Command, Container, Entry, Favorite, FolderChange, FolderItem, Link, Listing,
+    MixItem, PageLink, PageRef, PlaylistChoice, PlaylistItem, RadioSeed, TrackItem, TrackSource,
 };
 use wx_utils::Answer;
 use wxdragon::prelude::*;
@@ -158,6 +158,18 @@ impl Item {
         match self {
             Item::Artist(a) => Some(RadioSeed::Artist(a.clone())),
             _ => self.track().map(|t| RadioSeed::Track(t.clone())),
+        }
+    }
+
+    /// What its tidal.com address points to. Folders and TIDAL's own pages have none.
+    fn link(&self) -> Option<Link> {
+        match self {
+            Item::Album(a) => Some(Link::Album(a.id)),
+            Item::Artist(a) => Some(Link::Artist(a.id)),
+            Item::Playlist(p) => Some(Link::Playlist(p.uuid.clone())),
+            Item::Mix(m) => Some(Link::Mix(m.id.clone())),
+            Item::Link(_) | Item::Folder(_) => None,
+            _ => self.track().map(|t| Link::Track(t.id)),
         }
     }
 
@@ -349,9 +361,14 @@ pub(super) fn show_menu(ui: &Ui, state: &Rc<RefCell<State>>, on_queue: bool) {
     }
     st.menu_artists = artists;
 
+    let mut fourth = Vec::new();
+    if item.link().is_some() {
+        fourth.push(MenuEntry::Action(Action::CopyLink));
+    }
+
     let mut menu = Menu::builder().build();
     let mut separate = false;
-    for group in [first, second, third] {
+    for group in [first, second, third, fourth] {
         if group.is_empty() {
             continue;
         }
@@ -596,6 +613,16 @@ pub(super) fn act(ui: &Ui, state: &Rc<RefCell<State>>, action: Action) -> bool {
                     say(ui, s::LYRICS_NEED_A_TRACK, Some(Priority::High));
                 }
             }
+        }
+        Action::CopyLink => {
+            let item = focused_item(ui, &state.borrow());
+            let Some(item) = item else { return nothing_selected(ui) };
+            let said = match item.link() {
+                Some(link) if super::copy_text(&link.url()) => s::LINK_COPIED,
+                Some(_) => s::LINK_COPY_FAILED,
+                None => s::NO_LINK,
+            };
+            say(ui, said, Some(Priority::High));
         }
         Action::RefreshCollection => go_to_collection(ui, state, true),
         Action::AddToCollection | Action::RemoveFromCollection => {
