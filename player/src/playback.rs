@@ -8,8 +8,11 @@
 //! The output stream opens at the track's own sample rate and channel count,
 //! so nothing in Tidality resamples. What the OS does with it is reported in
 //! [`OutputInfo`]: macOS (cpal sets the device's nominal rate) plays it as
-//! is; Windows shared mode converts to the device's mix format itself, and
-//! exclusive mode (opt-in, see `exclusive`) runs the device at the track's rate.
+//! is; Windows shared mode converts to the device's mix format itself.
+//!
+//! The output can move to another device while a track plays
+//! ([`Playback::switch_output`]): the decode thread and the ring go on, and only the
+//! stream draining the ring is opened anew, so nothing is fetched or decoded again.
 
 use std::{
     sync::{
@@ -43,18 +46,7 @@ pub struct OutputInfo {
     /// What Tidality opened the stream with.
     pub stream_rate: u32,
     pub stream_channels: u16,
-    /// Bits per sample the device runs at in exclusive mode; `None` in shared mode.
-    pub exclusive_bits: Option<u16>,
-    /// Exclusive mode was asked for and couldn't be had: why. Shared mode plays instead.
-    pub exclusive_failed: Option<ExclusiveFailure>,
 }
-
-/// Why exclusive mode couldn't be had. Only Windows has it.
-#[cfg(target_os = "windows")]
-pub use crate::exclusive::ExclusiveFailure;
-#[cfg(not(target_os = "windows"))]
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ExclusiveFailure {}
 
 impl OutputInfo {
     /// Plain-text note on whether the OS resamples, for settings/status.
@@ -78,8 +70,6 @@ pub struct OutputPrefs {
     /// The device's name, as [`output_devices`] lists it; `None` for the system default.
     /// A device that isn't there falls back to the default.
     pub device: Option<String>,
-    /// WASAPI exclusive mode (Windows only), falling back to shared mode.
-    pub exclusive: bool,
 }
 
 /// The names of the output devices there are now.
@@ -90,6 +80,28 @@ pub fn output_devices() -> Vec<String> {
 
 fn device_name(device: &cpal::Device) -> String {
     device.description().map(|d| d.name().to_string()).unwrap_or_else(|_| "unknown device".into())
+}
+
+/// The device `prefs` name, or the default if it isn't there (or none is named).
+fn pick_device(prefs: &OutputPrefs) -> Result<cpal::Device, Error> {
+    let host = cpal::default_host();
+    let chosen = prefs.device.as_deref().and_then(|name| host.output_devices().ok()?.find(|d| device_name(d) == name));
+    match chosen {
+        Some(d) => Ok(d),
+        None => host.default_output_device().ok_or_else(|| Error::Output("no output device".into())),
+    }
+}
+
+/// Whether the output should move: off a device that's gone or no longer the default,
+/// or back to the chosen one when it's there again. `None` when it should stay.
+pub fn wanted_device(prefs: &OutputPrefs, playing_on: &str) -> Option<String> {
+    let host = cpal::default_host();
+    let wanted = prefs
+        .device
+        .as_deref()
+        .and_then(|name| host.output_devices().ok()?.map(|d| device_name(&d)).find(|d| d == name))
+        .or_else(|| host.default_output_device().map(|d| device_name(&d)))?;
+    (wanted != playing_on).then_some(wanted)
 }
 
 /// No track change is waiting to be heard.
@@ -117,6 +129,9 @@ pub(crate) struct Shared {
     flushes: AtomicU64,
     underruns: AtomicU64,
     error: Mutex<Option<String>>,
+    /// The output stream stopped: its device went, or (for the default device) another
+    /// became the default. [`Playback::switch_output`] opens a new one.
+    output_lost: AtomicBool,
     /// The source to play after the current one, until the decode thread takes it.
     next: Mutex<Option<Box<dyn Source>>>,
     /// What the decode thread switched to, for [`Playback::poll_transition`].
@@ -141,23 +156,16 @@ impl Default for Shared {
             flushes: AtomicU64::default(),
             underruns: AtomicU64::default(),
             error: Mutex::default(),
+            output_lost: AtomicBool::default(),
             next: Mutex::default(),
             switched: Mutex::default(),
         }
     }
 }
 
-impl Shared {
-    /// The output failed: [`Playback::error`] says so.
-    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
-    pub(crate) fn fail(&self, error: String) {
-        *self.error.lock().unwrap() = Some(error);
-    }
-}
-
 /// What the output pulls its samples from: the ring the decode thread fills, with
-/// priming, pausing, seeking and volume applied. cpal's callback and the exclusive-mode
-/// thread both call [`Renderer::render`].
+/// priming, pausing, seeking and volume applied. The output stream's callback calls
+/// [`Renderer::render`]; it outlives a stream, to be drained by the next.
 pub(crate) struct Renderer {
     consumer: rtrb::Consumer<f32>,
     shared: Arc<Shared>,
@@ -169,9 +177,10 @@ pub(crate) struct Renderer {
 }
 
 impl Renderer {
-    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
-    pub(crate) fn shared(&self) -> Arc<Shared> {
-        self.shared.clone()
+    /// Starts what comes next from silence, as after a seek: a new stream starts clean.
+    fn fade_in(&mut self) {
+        self.gain = 0.0;
+        self.ramp_left = RAMP_FRAMES;
     }
 
     /// Fills `data` (interleaved, a whole number of frames) with what's to be heard next.
@@ -258,13 +267,6 @@ impl Renderer {
     }
 }
 
-/// The open output stream. Dropping it stops the sound.
-enum Output {
-    Shared(#[allow(dead_code, reason = "held to keep it playing")] cpal::Stream),
-    #[cfg(target_os = "windows")]
-    Exclusive(#[allow(dead_code, reason = "held to keep it playing")] crate::exclusive::Stream),
-}
-
 #[derive(Debug, Clone)]
 struct TrackInfo {
     format: StreamFormat,
@@ -279,7 +281,9 @@ enum Command {
 pub struct Playback {
     shared: Arc<Shared>,
     commands: mpsc::Sender<Command>,
-    _output: Output,
+    /// The open output stream. Dropping it stops the sound.
+    stream: cpal::Stream,
+    renderer: Arc<Mutex<Renderer>>,
     decode_thread: Option<thread::JoinHandle<()>>,
     /// The track being heard.
     track: Mutex<TrackInfo>,
@@ -297,26 +301,8 @@ impl Playback {
         let duration = source.duration_secs();
         let channels = format.channels as usize;
 
-        let host = cpal::default_host();
-        let chosen = prefs.device.as_deref().and_then(|name| {
-            host.output_devices().ok()?.find(|d| device_name(d) == name)
-        });
-        let device = match chosen {
-            Some(d) => d,
-            None => host.default_output_device().ok_or_else(|| Error::Output("no output device".into()))?,
-        };
-        let device_name = device_name(&device);
-        let default = device.default_output_config().map_err(|e| Error::Output(e.to_string()))?;
-        let output = OutputInfo {
-            device_name,
-            device_rate: default.sample_rate(),
-            device_channels: default.channels(),
-            device_sample_format: format!("{:?}", default.sample_format()),
-            stream_rate: format.sample_rate,
-            stream_channels: format.channels,
-            exclusive_bits: None,
-            exclusive_failed: None,
-        };
+        let device = pick_device(prefs)?;
+        let output = output_info(&device, &format)?;
 
         let capacity = ((format.sample_rate as f64 * RING_SECS) as usize).max(4096) * channels;
         let (mut producer, consumer) = rtrb::RingBuffer::<f32>::new(capacity);
@@ -324,7 +310,7 @@ impl Playback {
         let shared = Arc::new(Shared::default());
         shared.volume.store(volume.to_bits(), Ordering::Relaxed);
 
-        let renderer = Renderer {
+        let renderer = Arc::new(Mutex::new(Renderer {
             consumer,
             shared: shared.clone(),
             channels,
@@ -332,8 +318,9 @@ impl Playback {
             priming: true,
             gain: volume,
             ramp_left: 0,
-        };
-        let (out, output) = open_output(&device, &format, renderer, prefs.exclusive, output)?;
+        }));
+        let stream = open_stream(&device, &format, &renderer, &shared)?;
+        stream.play().map_err(|e| Error::Output(e.to_string()))?;
 
         let (tx, rx) = mpsc::channel();
         let dec = shared.clone();
@@ -350,7 +337,8 @@ impl Playback {
         Ok(Self {
             shared,
             commands: tx,
-            _output: out,
+            stream,
+            renderer,
             decode_thread: Some(decode_thread),
             sample_rate: format.sample_rate,
             channels: format.channels,
@@ -367,6 +355,27 @@ impl Playback {
 
     pub fn output(&self) -> &OutputInfo {
         &self.output
+    }
+
+    /// Whether the output stream stopped because its device went away or stopped being
+    /// the default, since the last call. [`switch_output`](Self::switch_output) mends it.
+    pub fn output_lost(&self) -> bool {
+        self.shared.output_lost.swap(false, Ordering::Relaxed)
+    }
+
+    /// Moves the sound to the device `prefs` name (or the default) at once, carrying on
+    /// where it was. On failure the old stream plays on, if it still can.
+    pub fn switch_output(&mut self, prefs: &OutputPrefs) -> Result<(), Error> {
+        let format = StreamFormat { sample_rate: self.sample_rate, channels: self.channels, ..self.format() };
+        let device = pick_device(prefs)?;
+        let output = output_info(&device, &format)?;
+        let stream = open_stream(&device, &format, &self.renderer, &self.shared)?;
+        // The old stream stops before the new one starts: both would drain the ring.
+        self.stream = stream;
+        self.renderer.lock().unwrap().fade_in();
+        self.stream.play().map_err(|e| Error::Output(e.to_string()))?;
+        self.output = output;
+        Ok(())
     }
 
     pub fn duration_secs(&self) -> Option<f64> {
@@ -457,49 +466,50 @@ impl Playback {
     }
 }
 
-/// Opens the output, in exclusive mode if asked and possible, otherwise shared.
-fn open_output(
+fn output_info(device: &cpal::Device, format: &StreamFormat) -> Result<OutputInfo, Error> {
+    let default = device.default_output_config().map_err(|e| Error::Output(e.to_string()))?;
+    Ok(OutputInfo {
+        device_name: device_name(device),
+        device_rate: default.sample_rate(),
+        device_channels: default.channels(),
+        device_sample_format: format!("{:?}", default.sample_format()),
+        stream_rate: format.sample_rate,
+        stream_channels: format.channels,
+    })
+}
+
+/// A stream on `device` draining `renderer`, not yet started. Windows converts the
+/// track's format to the device's mix format itself (shared mode).
+fn open_stream(
     device: &cpal::Device,
     format: &StreamFormat,
-    renderer: Renderer,
-    exclusive: bool,
-    #[allow(unused_mut)] mut output: OutputInfo,
-) -> Result<(Output, OutputInfo), Error> {
-    #[cfg(target_os = "windows")]
-    let renderer = if exclusive {
-        let name = output.device_name.clone();
-        match crate::exclusive::Stream::open(&name, format.sample_rate, format.channels, renderer) {
-            Ok((stream, bits)) => {
-                output.exclusive_bits = Some(bits);
-                output.device_rate = format.sample_rate;
-                output.device_channels = format.channels;
-                return Ok((Output::Exclusive(stream), output));
-            }
-            Err((failure, renderer)) => {
-                output.exclusive_failed = Some(failure);
-                renderer.ok_or_else(|| Error::Output("the exclusive-mode output thread failed".into()))?
-            }
-        }
-    } else {
-        renderer
-    };
-    #[cfg(not(target_os = "windows"))]
-    let _ = exclusive;
-    let mut renderer = renderer;
-    let stream = device
+    renderer: &Arc<Mutex<Renderer>>,
+    shared: &Arc<Shared>,
+) -> Result<cpal::Stream, Error> {
+    let renderer = renderer.clone();
+    let lost = shared.clone();
+    device
         .build_output_stream(
             cpal::StreamConfig {
                 channels: format.channels,
                 sample_rate: format.sample_rate,
                 buffer_size: cpal::BufferSize::Default,
             },
-            move |data: &mut [f32], _| renderer.render(data),
-            |e| eprintln!("output error: {e}"),
+            // Only `switch_output` takes the lock otherwise, between two streams: never
+            // wait for it here, on the device's thread.
+            move |data: &mut [f32], _| match renderer.try_lock() {
+                Ok(mut r) => r.render(data),
+                Err(_) => data.fill(0.0),
+            },
+            move |e| {
+                tracing::warn!("output stream: {e}");
+                if matches!(e.kind(), cpal::ErrorKind::DeviceNotAvailable | cpal::ErrorKind::StreamInvalidated) {
+                    lost.output_lost.store(true, Ordering::Relaxed);
+                }
+            },
             None,
         )
-        .map_err(|e| Error::Output(e.to_string()))?;
-    stream.play().map_err(|e| Error::Output(e.to_string()))?;
-    Ok((Output::Shared(stream), output))
+        .map_err(|e| Error::Output(e.to_string()))
 }
 
 impl Drop for Playback {

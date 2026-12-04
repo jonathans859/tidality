@@ -22,9 +22,6 @@ pub struct Settings {
     pub collection_kind: CollectionKind,
     /// The output device's name; `None` for the system default.
     pub output_device: Option<String>,
-    /// WASAPI exclusive mode (Windows): bit-perfect, but other programs on the device,
-    /// a screen reader too, go silent while a track plays.
-    pub exclusive: bool,
     /// Look for a new version at each start.
     pub check_for_updates: bool,
     pub update_channel: UpdateChannel,
@@ -71,7 +68,6 @@ impl Default for Settings {
             repeat: Repeat::Off,
             collection_kind: CollectionKind::Tracks,
             output_device: None,
-            exclusive: false,
             // On by default, also for settings files from before it existed.
             check_for_updates: true,
             update_channel: UpdateChannel::Stable,
@@ -107,12 +103,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn fields_no_longer_used_are_ignored() {
+        // Exclusive mode was a setting until it was taken out.
+        let s: Settings = serde_json::from_str(r#"{"volume":0.2,"exclusive":true}"#).unwrap();
+        assert!((s.volume - 0.2).abs() < f32::EPSILON);
+    }
+
+    #[test]
     fn missing_fields_take_defaults() {
         let s: Settings = serde_json::from_str(r#"{"volume":0.2}"#).unwrap();
         assert_eq!(s.quality, Quality::HiResLossless);
         assert!((s.volume - 0.2).abs() < f32::EPSILON);
         assert!(s.check_for_updates, "an older file leaves update checks on");
-        assert!(!s.exclusive);
         assert_eq!(s.update_channel, UpdateChannel::Stable);
         assert_eq!(s.layout, Layout::default());
         assert!(s.lyrics_search && s.lyrics_online, "an older file gets lyrics search");

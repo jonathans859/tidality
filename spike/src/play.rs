@@ -11,6 +11,8 @@ enum Action {
     Pause,
     Resume,
     Stop,
+    /// Moves the sound to the device of that name, or to the default for "default".
+    Device(String),
 }
 
 fn parse_script(script: &str) -> Result<Vec<(f64, Action)>> {
@@ -23,6 +25,7 @@ fn parse_script(script: &str) -> Result<Vec<(f64, Action)>> {
             Some(("seek", v)) => Action::SeekTo(num(v)?),
             Some(("fwd", v)) => Action::Forward(num(v)?),
             Some(("back", v)) => Action::Back(num(v)?),
+            Some(("device", v)) => Action::Device(v.to_owned()),
             None if action == "pause" => Action::Pause,
             None if action == "resume" => Action::Resume,
             None if action == "stop" => Action::Stop,
@@ -56,7 +59,7 @@ pub async fn run(
 
     let source = tidality_player::open_source(&manifest, reqwest::Client::new()).await?;
     let t_open = t0.elapsed();
-    let playback = Playback::start(source, volume, prefs)?;
+    let mut playback = Playback::start(source, volume, prefs)?;
     let out = playback.output();
     println!("Format: {}", playback.format().describe());
     println!(
@@ -65,12 +68,6 @@ pub async fn run(
         out.stream_rate, out.stream_channels
     );
     println!("{}", out.resampling_note());
-    if let Some(bits) = out.exclusive_bits {
-        println!("Exclusive mode, {bits} bits per sample");
-    }
-    if let Some(why) = &out.exclusive_failed {
-        println!("Exclusive mode failed ({why:?}), playing in shared mode");
-    }
     println!(
         "Duration: {}",
         playback.duration_secs().map(fmt_time).unwrap_or_else(|| "unknown".into())
@@ -110,6 +107,19 @@ pub async fn run(
                 Action::Back(s) => { playback.seek_by(-s); format!("back {s} s") }
                 Action::Pause => { playback.set_paused(true); "pause".into() }
                 Action::Resume => { playback.set_paused(false); "resume".into() }
+                Action::Device(name) => {
+                    let to = tidality_player::OutputPrefs { device: (name != "default").then_some(name) };
+                    let t = Instant::now();
+                    match playback.switch_output(&to) {
+                        Ok(()) => format!(
+                            "moved to {} in {} ms, position {}",
+                            playback.output().device_name,
+                            t.elapsed().as_millis(),
+                            fmt_time(playback.position_secs())
+                        ),
+                        Err(e) => format!("couldn't move: {e}"),
+                    }
+                }
                 Action::Stop => {
                     println!("[{:6.2}] stop at {}", elapsed, fmt_time(before));
                     return report_end(&playback);

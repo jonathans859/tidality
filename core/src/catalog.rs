@@ -94,6 +94,15 @@ pub struct PageLink {
     pub path: String,
 }
 
+/// What the user can change of a playlist of their own.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct PlaylistDetails {
+    pub title: String,
+    pub description: String,
+    /// Anyone can find it; otherwise only those with its link.
+    pub public: bool,
+}
+
 /// A folder of the user's playlists.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FolderItem {
@@ -141,6 +150,8 @@ pub struct Page {
     pub sections: Vec<Section>,
     /// An artist's biography as plain text, paragraphs on lines of their own.
     pub bio: Option<String>,
+    /// The artist whose page it is, if it's an artist's.
+    pub artist: Option<ArtistItem>,
 }
 
 /// Which page to open.

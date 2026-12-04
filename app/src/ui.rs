@@ -7,6 +7,7 @@
 //! drains.
 
 mod add_to_playlist;
+mod edit_playlist;
 mod items;
 mod settings;
 
@@ -23,7 +24,7 @@ use live_region::Priority;
 use quiet_list::{QuietList, Select};
 use souvlaki::{MediaControlEvent, SeekDirection};
 use tidality_core::{
-    ArtistItem, CollectionKind, Command, Container, Engine, Entry, Event as CoreEvent, EventSink, ExclusiveFailure,
+    ArtistItem, CantUndo, CollectionKind, Command, Container, Engine, Entry, Event as CoreEvent, EventSink, OutputChange,
     Failure, Favorite, FolderItem, Link, Listing, LyricsHit, NowPlaying, Page, PageLink, Quality, QueueView, Repeat, SearchResults, Settings,
     TrackItem, TrackSource,
 };
@@ -333,6 +334,11 @@ struct State {
     /// The playlists are being read again after a change of ours: no summary when they
     /// come, and with a folder id, that folder is selected.
     quiet_playlists: Option<Option<String>>,
+    /// Rows taken out of the collection lists, with where they were, to put back if the
+    /// item comes back (by Undo): one item per listing.
+    unlisted: Vec<(Favorite, usize, Listing)>,
+    /// The playlist whose details were asked for, to edit.
+    pending_edit: Option<String>,
     /// As the engine last reported them, for the Settings dialog.
     settings: Settings,
     updater: Arc<UpdaterConfig>,
@@ -340,8 +346,6 @@ struct State {
     update_found: Option<String>,
     /// Set by the updater when its installer is ready and Tidality should close.
     update_quit: Arc<AtomicBool>,
-    /// The last reason exclusive mode failed, said once rather than with every track.
-    exclusive_said: Option<ExclusiveFailure>,
 }
 
 impl State {
@@ -459,11 +463,12 @@ fn build(
         folders: Vec::new(),
         open_folder: None,
         quiet_playlists: None,
+        unlisted: Vec::new(),
+        pending_edit: None,
         settings: Settings::default(),
         updater: updates::config(install),
         update_found: None,
         update_quit: Arc::new(AtomicBool::new(false)),
-        exclusive_said: None,
     }));
 
     bind(ui, &state);
@@ -536,6 +541,12 @@ fn menu_bar(keymap: &Keymap) -> MenuBar {
         .append_item(ID_EXIT, s::MENU_EXIT, s::MENU_EXIT_HELP)
         .build();
 
+    let edit = Menu::builder().build();
+    add(&edit, Action::Undo, ItemKind::Normal);
+    add(&edit, Action::Redo, ItemKind::Normal);
+    edit.append_separator();
+    add(&edit, Action::Edit, ItemKind::Normal);
+
     let playback = Menu::builder().build();
     for group in [
         &[Action::PlayPause, Action::Stop][..],
@@ -596,6 +607,7 @@ fn menu_bar(keymap: &Keymap) -> MenuBar {
 
     MenuBar::builder()
         .append(app, s::MENU_APP)
+        .append(edit, s::MENU_EDIT)
         .append(playback, s::MENU_PLAYBACK)
         .append(queue, s::MENU_QUEUE)
         .append(view, s::MENU_VIEW)
@@ -1065,7 +1077,6 @@ fn edit_settings(ui: &Ui, state: &Rc<RefCell<State>>) {
     let Some(chosen) = settings::show(&ui.frame, &current) else { return };
     let mut st = state.borrow_mut();
     st.settings.output_device = chosen.output.device.clone();
-    st.settings.exclusive = chosen.output.exclusive;
     st.settings.check_for_updates = chosen.check_for_updates;
     st.settings.update_channel = chosen.update_channel;
     st.send(Command::SetOutput(chosen.output));
@@ -1463,6 +1474,28 @@ fn bind(ui: Ui, state: &Rc<RefCell<State>>) {
     }
 }
 
+/// Undo and Redo in the search field go to the field, as they would without the
+/// shortcuts: its one undo takes itself back, so it redoes too. Anywhere else they take
+/// back the last change, or make again the last one taken back.
+fn undo(ui: &Ui, state: &Rc<RefCell<State>>, redo: bool) {
+    if ui.search.has_focus() {
+        undo_typing(&ui.search);
+    } else {
+        state.borrow().send(if redo { Command::Redo } else { Command::Undo });
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn undo_typing(field: &TextCtrl) {
+    use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{SendMessageW, WM_UNDO};
+    // SAFETY: the handle is the edit control's own window, alive while the field is.
+    unsafe { SendMessageW(HWND(field.get_handle()), WM_UNDO, Some(WPARAM(0)), Some(LPARAM(0))) };
+}
+
+#[cfg(not(target_os = "windows"))]
+fn undo_typing(_field: &TextCtrl) {}
+
 fn play_selected_entry(ui: &Ui, state: &Rc<RefCell<State>>) {
     if let Some(id) = ui.queue.selected().filter(|id| *id != NO_ENTRY) {
         state.borrow().send(Command::PlayEntry(id));
@@ -1475,6 +1508,8 @@ fn act(ui: &Ui, state: &Rc<RefCell<State>>, action: Action) {
         return;
     }
     match action {
+        Action::Undo => undo(ui, state, false),
+        Action::Redo => undo(ui, state, true),
         Action::PlayPause => toggle_pause(ui, state),
         Action::Stop => stop(ui, state),
         Action::Next => state.borrow().send(Command::Next),
@@ -1560,6 +1595,7 @@ fn act(ui: &Ui, state: &Rc<RefCell<State>>, action: Action) {
         | Action::Radio
         | Action::Lyrics
         | Action::CopyLink
+        | Action::Edit
         | Action::RefreshCollection => {}
         // Handled in `player_view_action`.
         Action::PlayerView => {}
@@ -1887,6 +1923,21 @@ fn handle(ui: &Ui, state: &Rc<RefCell<State>>, event: CoreEvent) {
         },
         CoreEvent::CollectionOpened { kind, listing, .. } => items::collection_opened(ui, state, kind, listing),
         CoreEvent::FavoriteSet { item, on } => items::favorite_set(ui, state, item, on),
+        CoreEvent::Undone { redo, what } => {
+            let said = s::undone(redo, &what);
+            items::applied(ui, state, what);
+            say(ui, &said, Some(Priority::Medium));
+        }
+        CoreEvent::Changed(what) => {
+            let said = s::changed(&what);
+            items::applied(ui, state, what);
+            say(ui, &said, Some(Priority::Medium));
+        }
+        CoreEvent::CantUndo { redo, why } => {
+            let said = if why == CantUndo::Busy { s::undo_busy(redo) } else { s::nothing_to_undo(redo) };
+            say(ui, said, Some(Priority::High));
+        }
+        CoreEvent::PlaylistDetails { playlist, details } => items::playlist_details(ui, state, playlist, details),
         CoreEvent::OwnPlaylists { choices, tracks } => items::own_playlists(ui, state, choices, tracks),
         CoreEvent::RemovedTracks { playlist, positions } => {
             // The dialog it was done from has said so.
@@ -1918,18 +1969,23 @@ fn handle(ui: &Ui, state: &Rc<RefCell<State>>, event: CoreEvent) {
                 m.playing(&now);
             }
             let spoken = s::now_playing_spoken(&now);
-            // Said once, not with every track that plays in shared mode after it.
-            let failed = now.output.exclusive_failed.clone();
-            let exclusive_news = (failed.is_some() && failed != st.exclusive_said).then(|| failed.clone()).flatten();
-            st.exclusive_said = failed;
             st.now = Some(now);
             refresh_queue(ui, &st);
             sync_player(ui, &st);
             drop(st);
             say(ui, &spoken, Some(Priority::Medium));
-            if let Some(why) = exclusive_news {
-                say(ui, &s::exclusive_failed(&why), Some(Priority::Medium));
+        }
+        CoreEvent::Output(change) => {
+            let mut st = state.borrow_mut();
+            let paused = st.paused;
+            if let OutputChange::Moved { to, .. } = &change
+                && let Some(now) = st.now.as_mut()
+            {
+                now.output = to.clone();
+                ui.now.change_value(&s::now_playing_text(now, paused));
             }
+            drop(st);
+            say(ui, &s::output_change(&change), Some(Priority::Medium));
         }
         CoreEvent::Inspected { entry, inspection } => {
             let mut st = state.borrow_mut();

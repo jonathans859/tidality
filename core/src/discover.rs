@@ -40,6 +40,9 @@ impl Session {
                 if page.title.is_empty() {
                     page.title = artist.name.clone();
                 }
+                // Opened from a link, the artist comes without a name: the page has it.
+                let name = if artist.name.is_empty() { page.title.clone() } else { artist.name.clone() };
+                page.artist = Some(ArtistItem { id: artist.id, name });
                 Ok(page)
             }
             PageRef::Releases => self.releases().await,
@@ -50,7 +53,7 @@ impl Session {
                 } else {
                     vec![Section { title: folder.name.clone(), entries, more: None }]
                 };
-                Ok(Page { title: folder.name.clone(), sections, bio: None })
+                Ok(Page { title: folder.name.clone(), sections, bio: None, artist: None })
             }
         }
     }
@@ -74,7 +77,7 @@ impl Session {
         } else {
             vec![Section { title: String::new(), entries, more: None }]
         };
-        Ok(Page { title: String::new(), sections, bio: None })
+        Ok(Page { title: String::new(), sections, bio: None, artist: None })
     }
 
     async fn home(&self) -> Result<Page, TidalError> {
@@ -96,7 +99,7 @@ impl Session {
                 sections.push(Section { title, entries, more: None });
             }
         }
-        Ok(Page { title: String::new(), sections, bio: None })
+        Ok(Page { title: String::new(), sections, bio: None, artist: None })
     }
 
     async fn page_at(&self, path: &str) -> Result<Page, TidalError> {
@@ -139,7 +142,7 @@ impl Session {
                 .map(|path| PageLink { title: String::new(), path });
             sections.push(Section { title: module.title.clone().unwrap_or_default(), entries, more });
         }
-        Ok(Page { title: page.title, sections, bio })
+        Ok(Page { title: page.title, sections, bio, artist: None })
     }
 
     /// The mix a radio plays: TIDAL's track or artist mix.

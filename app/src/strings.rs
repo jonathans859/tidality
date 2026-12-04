@@ -5,8 +5,8 @@
 
 use tidality_core::{
     AlbumItem, ArtistItem, AudioFormat, CollectionKind, Container, Entry, Failure, FolderChange, FolderItem, LoginKind,
-    LyricsHit, LyricsOrigin, LyricsSearchFailure, MixItem, NowPlaying, Page, PlayFailure, PlaylistChoice, PlaylistItem, Quality, Repeat, SearchResults, Section, TrackItem, ExclusiveFailure, UpdateChannel,
-    Finding, Inspection,
+    LyricsHit, LyricsOrigin, LyricsSearchFailure, MixItem, NowPlaying, OutputChange, Page, PlayFailure, PlaylistChoice, PlaylistItem, Quality, Repeat, SearchResults, Section, TrackItem, UpdateChannel,
+    Finding, Inspection, Applied, PlaylistDetails,
 };
 
 pub const APP_NAME: &str = "Tidality";
@@ -19,10 +19,11 @@ pub const MENU_LOG_OUT: &str = "Log &out";
 pub const MENU_LOG_OUT_HELP: &str = "Forget this TIDAL login and log in again";
 pub const MENU_EXIT: &str = "E&xit\tCtrl+Q";
 pub const MENU_SETTINGS: &str = "&Settings\u{2026}\tCtrl+,";
-pub const MENU_SETTINGS_HELP: &str = "The output device, exclusive mode, where the queue shows, lyrics search, and updates";
+pub const MENU_SETTINGS_HELP: &str = "The output device, where the queue shows, lyrics search, and updates";
 pub const MENU_CHECK_UPDATES: &str = "Check for &updates\u{2026}";
 pub const MENU_CHECK_UPDATES_HELP: &str = "Look for a newer Tidality and offer to install it";
 pub const MENU_EXIT_HELP: &str = "Stop playback and close Tidality";
+pub const MENU_EDIT: &str = "&Edit";
 pub const MENU_PLAYBACK: &str = "&Player";
 pub const MENU_QUALITY: &str = "&Quality";
 pub const MENU_QUALITY_HELP: &str = "The tier to ask TIDAL for first";
@@ -598,6 +599,117 @@ pub fn removed_from_playlist(p: &PlaylistItem) -> String {
     format!("Removed from {}.", p.title)
 }
 
+// Undo and Redo.
+pub fn nothing_to_undo(redo: bool) -> &'static str {
+    if redo { "Nothing to redo." } else { "Nothing to undo." }
+}
+
+pub fn undo_busy(redo: bool) -> &'static str {
+    if redo {
+        "The last change is still on its way to TIDAL. Redo in a moment."
+    } else {
+        "The last change is still on its way to TIDAL. Undo in a moment."
+    }
+}
+
+/// What Undo or Redo did. Said the same either way: each puts back a state there was.
+pub fn undone(redo: bool, what: &Applied) -> String {
+    format!("{}: {}", if redo { "Redone" } else { "Undone" }, applied_again(what))
+}
+
+/// A change made from the Edit playlist dialog or by deleting a playlist.
+pub fn changed(what: &Applied) -> String {
+    match what {
+        Applied::PlaylistEdited { playlist, .. } => format!("Changes to {} saved.", playlist.title),
+        Applied::PlaylistDeleted { playlist } => format!("Playlist {} deleted.", playlist.title),
+        other => applied_again(other),
+    }
+}
+
+fn applied_again(what: &Applied) -> String {
+    let quoted = |t: &str| format!("\u{201c}{t}\u{201d}");
+    // "“Song” is" or "3 tracks are".
+    let tracks_are = |titles: Vec<&str>| match titles.as_slice() {
+        [one] => format!("{} is", quoted(one)),
+        many => format!("{} tracks are", many.len()),
+    };
+    match what {
+        Applied::Favorite { name, on: true, .. } => format!("{} is in your collection again.", quoted(name)),
+        Applied::Favorite { name, on: false, .. } => format!("{} is out of your collection again.", quoted(name)),
+        Applied::TracksIn { playlist, tracks } => {
+            format!("{} in {} again.", tracks_are(tracks.iter().map(|(_, t)| t.title.as_str()).collect()), playlist.title)
+        }
+        Applied::TracksOut { playlist, tracks, .. } => {
+            format!("{} out of {} again.", tracks_are(tracks.iter().map(|t| t.title.as_str()).collect()), playlist.title)
+        }
+        Applied::Folder(FolderChange::Created { folder, playlists }) if playlists.is_empty() => {
+            format!("Folder {} is back.", folder.name)
+        }
+        Applied::Folder(FolderChange::Created { folder, playlists }) => format!(
+            "Folder {} is back, with {} in it.",
+            folder.name,
+            count_of(playlists.len(), "playlist", "playlists")
+        ),
+        Applied::Folder(FolderChange::Deleted { folder, moved: 0 }) => format!("Folder {} is deleted again.", folder.name),
+        Applied::Folder(FolderChange::Deleted { folder, .. }) => {
+            format!("Folder {} is deleted again; its playlists are at the top level.", folder.name)
+        }
+        Applied::Folder(FolderChange::Renamed { name, .. }) => format!("The folder is called {name} again."),
+        Applied::Folder(other) => folder_changed(other),
+        Applied::PlaylistEdited { playlist, from, to } => playlist_edited_again(&playlist.title, from, to),
+        Applied::PlaylistMade { playlist, .. } => format!(
+            "Playlist {} is back, with {}. Its link is new.",
+            playlist.title,
+            count_of(playlist.track_count.unwrap_or(0) as usize, "track", "tracks")
+        ),
+        Applied::PlaylistDeleted { playlist } => format!("Playlist {} is deleted again.", playlist.title),
+        Applied::QueueIn(tracks) => {
+            format!("{} in the queue again.", tracks_are(tracks.iter().map(|t| t.title.as_str()).collect()))
+        }
+        Applied::QueueOut(tracks) => {
+            format!("{} out of the queue again.", tracks_are(tracks.iter().map(|t| t.title.as_str()).collect()))
+        }
+    }
+}
+
+fn playlist_edited_again(title: &str, from: &PlaylistDetails, to: &PlaylistDetails) -> String {
+    let mut said = Vec::new();
+    if from.title != to.title {
+        said.push(format!("The playlist is called {} again.", to.title));
+    }
+    if from.description != to.description {
+        said.push(if to.description.is_empty() {
+            format!("{title} has no description again.")
+        } else {
+            format!("{title} has its description back.")
+        });
+    }
+    if from.public != to.public {
+        said.push(format!("{title} is {} again.", if to.public { "public" } else { "private" }));
+    }
+    if said.is_empty() {
+        said.push(format!("{title} is as it was."));
+    }
+    said.join(" ")
+}
+
+pub const EDIT_NEEDS_PLAYLIST: &str = "Select one of your playlists or folders, or open a playlist of yours.";
+pub const EDIT_NOT_YOURS: &str = "This playlist isn't yours, so it can't be edited.";
+pub const PLAYLIST_DETAILS_LOADING: &str = "Getting the playlist\u{2026}";
+pub const EDIT_PLAYLIST_TITLE: &str = "Edit playlist";
+pub const EDIT_PLAYLIST_NAME: &str = "&Name:";
+pub const EDIT_PLAYLIST_DESCRIPTION: &str = "&Description:";
+pub const EDIT_PLAYLIST_PUBLIC: &str = "&Public: anyone can find it on TIDAL";
+pub const CTX_DELETE_PLAYLIST: &str = "Delete playlist\u{2026}";
+pub const DELETE_PLAYLIST_TITLE: &str = "Delete playlist";
+
+pub fn confirm_delete_playlist(p: &PlaylistItem) -> String {
+    format!(
+        "Delete the playlist {}? Undo (Ctrl+Z) can make it again with its tracks, but as a new playlist: links to this one stop working, and anyone following it loses it.",
+        p.title
+    )
+}
+
 // Discovery: pages, sections, mixes, links.
 pub const HOME_TITLE: &str = "Home";
 pub const OPENING_HOME: &str = "Opening Home\u{2026}";
@@ -728,9 +840,6 @@ pub fn format(f: &AudioFormat) -> String {
 pub const SETTINGS_TITLE: &str = "Settings";
 pub const SETTINGS_DEVICE: &str = "&Output device:";
 pub const DEFAULT_DEVICE: &str = "System default";
-pub const SETTINGS_EXCLUSIVE: &str = "&Exclusive mode: bit-perfect at full volume, but every other program on this device, \
-     a screen reader too, goes silent while a track plays";
-pub const SETTINGS_OUTPUT_APPLIES: &str = "Output changes take effect from the next track.";
 pub const SETTINGS_QUEUE_IN_MAIN: &str = "Show the &queue with the search and results";
 pub const SETTINGS_QUEUE_IN_PLAYER: &str = "Show the queue in the &player view";
 pub const SETTINGS_CHECK_UPDATES: &str = "Check for &updates at startup";
@@ -755,28 +864,16 @@ pub fn updated_to(version: &str) -> String {
     format!("Updated to {APP_NAME} {version}.")
 }
 
-/// Why exclusive mode couldn't be had, said once when it happens.
-pub fn exclusive_failed(why: &ExclusiveFailure) -> String {
-    format!("Exclusive mode isn't available: {}. Playing in shared mode.", exclusive_reason(why))
-}
-
-#[cfg(target_os = "windows")]
-fn exclusive_reason(why: &ExclusiveFailure) -> String {
-    match why {
-        ExclusiveFailure::InUse => "another program is using the device exclusively".to_owned(),
-        ExclusiveFailure::NotAllowed => {
-            "the device doesn't allow it. Sound settings, the device's properties, Advanced, can change that".to_owned()
-        }
-        ExclusiveFailure::Format { rate, channels } => {
-            format!("the device can't play {} with {channels} channels", khz(*rate))
-        }
-        ExclusiveFailure::Other(e) => e.clone(),
+/// The sound moved to another device while playing, or couldn't.
+pub fn output_change(change: &OutputChange) -> String {
+    match change {
+        OutputChange::Moved { to, gone: Some(gone) } => format!("{gone} is gone. Playing on {}.", to.device),
+        OutputChange::Moved { to, gone: None } => format!("Playing on {}.", to.device),
+        OutputChange::Failed { device, reason } => format!(
+            "Couldn't switch to {}: {reason}",
+            device.as_deref().unwrap_or("the system default")
+        ),
     }
-}
-
-#[cfg(not(target_os = "windows"))]
-fn exclusive_reason(why: &ExclusiveFailure) -> String {
-    match *why {}
 }
 
 fn khz(rate: u32) -> String {
@@ -817,9 +914,7 @@ pub fn now_playing_text(n: &NowPlaying, paused: bool) -> String {
         ));
     }
     let mut output = format!("Output: {}", n.output.device);
-    if let Some(bits) = n.output.exclusive_bits {
-        output.push_str(&format!(" at {}, exclusive mode, {bits}-bit.", khz(n.output.device_rate)));
-    } else if n.output.device_rate != n.format.sample_rate && n.output.device_rate != 0 {
+    if n.output.device_rate != n.format.sample_rate && n.output.device_rate != 0 {
         output.push_str(&format!(
             ", running at {}. The system converts {} to {}, so this isn't bit-perfect.",
             khz(n.output.device_rate),

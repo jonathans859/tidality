@@ -46,6 +46,24 @@ pub struct Saved<T> {
     pub unshuffled: Vec<usize>,
 }
 
+/// Entries taken out of a queue, with where they were, to be put back.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Taken<T> {
+    /// Lowest index first: (index in the queue, index in the unshuffled order, entry).
+    entries: Vec<(usize, Option<usize>, Entry<T>)>,
+}
+
+impl<T> Taken<T> {
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// In the order they were in the queue.
+    pub fn items(&self) -> impl Iterator<Item = &T> {
+        self.entries.iter().map(|(_, _, e)| &e.item)
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Queue<T> {
     entries: Vec<Entry<T>>,
@@ -221,6 +239,56 @@ impl<T: Clone> Queue<T> {
         Some(entry)
     }
 
+    /// Takes these entries out, as [`Queue::remove`] would one by one, and keeps where
+    /// they were for [`Queue::put_back`]. Ids not in the queue are passed over.
+    pub fn take(&mut self, ids: &[u64]) -> Taken<T> {
+        let mut found: Vec<(usize, Option<usize>, u64)> = ids
+            .iter()
+            .filter_map(|id| Some((self.index_of(*id)?, self.unshuffled.iter().position(|u| u == id), *id)))
+            .collect();
+        found.sort_unstable_by_key(|f| f.0);
+        found.dedup_by_key(|f| f.0);
+        // Highest first, so the indices still to go stay right.
+        let mut entries: Vec<_> =
+            found.into_iter().rev().filter_map(|(index, order, id)| Some((index, order, self.remove(id)?))).collect();
+        entries.reverse();
+        Taken { entries }
+    }
+
+    /// Puts entries taken out back where they were, ids and all, or at the end if the
+    /// queue has grown shorter since. An entry that was current comes back as what plays
+    /// next; make it current again if it's still playing. Returns their ids.
+    pub fn put_back(&mut self, taken: Taken<T>) -> Vec<u64> {
+        let mut orders: Vec<(usize, u64)> = Vec::new();
+        let mut ids = Vec::with_capacity(taken.entries.len());
+        for (index, order, entry) in taken.entries {
+            let at = index.min(self.entries.len());
+            self.position = match self.position {
+                Position::At(i) if i >= at => Position::At(i + 1),
+                Position::Before(i) if i > at => Position::Before(i + 1),
+                p => p,
+            };
+            ids.push(entry.id);
+            if self.shuffle {
+                orders.push((order.unwrap_or(at), entry.id));
+            }
+            self.entries.insert(at, entry);
+        }
+        // Lowest first, as in the queue, so each lands where it was.
+        orders.sort_unstable_by_key(|o| o.0);
+        for (order, id) in orders {
+            let at = order.min(self.unshuffled.len());
+            self.unshuffled.insert(at, id);
+        }
+        ids
+    }
+
+    /// The ids of every entry but the current one.
+    pub fn others(&self) -> Vec<u64> {
+        let current = self.current_id();
+        self.entries.iter().map(|e| e.id).filter(|id| Some(*id) != current).collect()
+    }
+
     /// Takes out everything but the current entry.
     pub fn clear_others(&mut self) {
         let keep = self.current().cloned();
@@ -379,6 +447,95 @@ mod saved_tests {
         back.restore(bad);
         back.set_shuffle(false);
         assert_eq!(back.len(), 10);
+    }
+}
+
+#[cfg(test)]
+mod put_back_tests {
+    use super::*;
+
+    fn items(q: &Queue<u32>) -> Vec<u32> {
+        q.entries().iter().map(|e| e.item).collect()
+    }
+
+    fn queue(n: u32, start: usize) -> Queue<u32> {
+        let mut q = Queue::new(7);
+        q.replace((0..n).collect(), start);
+        q
+    }
+
+    fn id_of(q: &Queue<u32>, item: u32) -> u64 {
+        q.entries().iter().find(|e| e.item == item).unwrap().id
+    }
+
+    #[test]
+    fn one_entry_comes_back_where_it_was_with_its_id() {
+        let mut q = queue(5, 3);
+        let id = id_of(&q, 1);
+        let taken = q.take(&[id]);
+        assert_eq!(items(&q), [0, 2, 3, 4]);
+        assert_eq!(q.current().map(|e| e.item), Some(3));
+        assert_eq!(q.put_back(taken), [id]);
+        assert_eq!(items(&q), [0, 1, 2, 3, 4]);
+        assert_eq!(q.current().map(|e| e.item), Some(3));
+        assert_eq!(id_of(&q, 1), id);
+    }
+
+    #[test]
+    fn clearing_all_but_the_current_one_is_undone() {
+        let mut q = queue(6, 2);
+        let taken = q.take(&q.others());
+        assert_eq!(items(&q), [2]);
+        assert_eq!(taken.items().copied().collect::<Vec<_>>(), [0, 1, 3, 4, 5]);
+        q.put_back(taken);
+        assert_eq!(items(&q), [0, 1, 2, 3, 4, 5]);
+        assert_eq!(q.current().map(|e| e.item), Some(2));
+    }
+
+    #[test]
+    fn the_current_entry_comes_back_as_next() {
+        let mut q = queue(4, 1);
+        let current = q.current_id().unwrap();
+        let taken = q.take(&[current]);
+        assert_eq!(q.current(), None);
+        q.put_back(taken);
+        assert_eq!(items(&q), [0, 1, 2, 3]);
+        assert_eq!(q.after_current(), Some(current));
+        assert!(q.set_current(current));
+    }
+
+    #[test]
+    fn removals_undone_in_reverse_order_restore_the_queue() {
+        let mut q = queue(5, 0);
+        let a = q.take(&[id_of(&q, 4)]);
+        let b = q.take(&[id_of(&q, 2)]);
+        let c = q.take(&[id_of(&q, 3)]);
+        assert_eq!(items(&q), [0, 1]);
+        for t in [c, b, a] {
+            q.put_back(t);
+        }
+        assert_eq!(items(&q), [0, 1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn a_shorter_queue_takes_them_at_the_end() {
+        let mut q = queue(5, 0);
+        let taken = q.take(&[id_of(&q, 4)]);
+        q.take(&[id_of(&q, 1), id_of(&q, 2)]);
+        q.put_back(taken);
+        assert_eq!(items(&q), [0, 3, 4]);
+    }
+
+    #[test]
+    fn the_unshuffled_order_comes_back_too() {
+        let mut q = queue(8, 0);
+        q.set_shuffle(true);
+        let shuffled = items(&q);
+        let taken = q.take(&q.others());
+        q.put_back(taken);
+        assert_eq!(items(&q), shuffled);
+        q.set_shuffle(false);
+        assert_eq!(items(&q), (0..8).collect::<Vec<_>>());
     }
 }
 

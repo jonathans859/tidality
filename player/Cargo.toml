@@ -12,6 +12,7 @@ rtrb.workspace = true
 reqwest.workspace = true
 tokio.workspace = true
 thiserror.workspace = true
+tracing.workspace = true
 quick-xml.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -20,12 +21,6 @@ stream-download.workspace = true
 # The spectrum for checking whether a lossless track is what it says (inspect.rs). Without
 # its SIMD code, which made the exe 0.5 MB bigger for a few milliseconds per track.
 rustfft = { version = "6.4", default-features = false }
-
-# WASAPI exclusive mode, opt-in: cpal opens shared-mode streams only.
-[target.'cfg(target_os = "windows")'.dependencies]
-wasapi = "0.28"
-# Already in the tree through wasapi; named for the AUDCLNT_E_* codes.
-windows = { version = "0.62", features = ["Win32_Media_Audio"] }
 
 [dev-dependencies]
 rustls.workspace = true

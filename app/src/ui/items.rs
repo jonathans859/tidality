@@ -8,12 +8,13 @@ use std::rc::Rc;
 use live_region::Priority;
 use tidality_core::{
     AlbumItem, ArtistItem, CollectionKind, Command, Container, Entry, Favorite, FolderChange, FolderItem, Link, Listing,
-    MixItem, PageLink, PageRef, PlaylistChoice, PlaylistItem, RadioSeed, TrackItem, TrackSource,
+    Applied, MixItem, PageLink, PageRef, PlaylistChoice, PlaylistDetails, PlaylistItem, RadioSeed, TrackItem, TrackSource,
 };
 use wx_utils::Answer;
 use wxdragon::prelude::*;
 
 use super::add_to_playlist::{self, Chosen};
+use super::edit_playlist;
 use super::{NO_ENTRY, Place, Screen, State, Ui, action_id, action_label, fill_list, say};
 use crate::keymap::Action;
 use crate::strings as s;
@@ -26,6 +27,7 @@ const ID_CTX_NEW_FOLDER: i32 = ID_HIGHEST + 14;
 const ID_CTX_RENAME_FOLDER: i32 = ID_HIGHEST + 15;
 const ID_CTX_DELETE_FOLDER: i32 = ID_HIGHEST + 16;
 const ID_CTX_MOVE_TO_FOLDER: i32 = ID_HIGHEST + 17;
+const ID_CTX_DELETE_PLAYLIST: i32 = ID_HIGHEST + 18;
 /// One id per artist from here, for "Go to artist" with several.
 pub(super) const ID_CTX_ARTIST: i32 = ID_HIGHEST + 50;
 const MAX_ARTISTS: usize = 30;
@@ -45,6 +47,8 @@ enum Later {
     RenameFolder(FolderItem),
     DeleteFolder(FolderItem),
     MoveToFolder(PlaylistItem),
+    EditPlaylist { playlist: PlaylistItem, details: PlaylistDetails },
+    DeletePlaylist(PlaylistItem),
     /// A window of text to read: lyrics, a biography.
     Text { title: String, text: String },
 }
@@ -95,6 +99,8 @@ fn run(ui: &Ui, state: &Rc<RefCell<State>>, job: Later) {
         Later::RenameFolder(folder) => rename_folder(ui, state, folder),
         Later::DeleteFolder(folder) => delete_folder(ui, state, folder),
         Later::MoveToFolder(playlist) => move_to_folder(ui, state, playlist),
+        Later::EditPlaylist { playlist, details } => edit_playlist(ui, state, playlist, details),
+        Later::DeletePlaylist(playlist) => delete_playlist(ui, state, playlist),
         Later::Text { title, text } => wx_utils::show_text(&ui.frame, &title, &text),
     }
 }
@@ -117,6 +123,19 @@ pub(super) enum Item {
 }
 
 impl Item {
+    /// What it's called, to say what Undo took back.
+    fn name(&self) -> String {
+        match self {
+            Item::Album(a) => a.title.clone(),
+            Item::Artist(a) => a.name.clone(),
+            Item::Playlist(p) => p.title.clone(),
+            Item::Mix(m) => m.title.clone(),
+            Item::Link(l) => l.title.clone(),
+            Item::Folder(f) => f.name.clone(),
+            _ => self.track().map(|t| t.title.clone()).unwrap_or_default(),
+        }
+    }
+
     fn track(&self) -> Option<&TrackItem> {
         match self {
             Item::Track { tracks, index } => tracks.get(*index),
@@ -262,7 +281,12 @@ pub(super) fn focused_item(ui: &Ui, st: &State) -> Option<Item> {
         let row = st.queue.rows.iter().find(|r| r.id == entry)?;
         return Some(Item::Queued { entry, track: row.track.clone() });
     }
-    listed_item(ui, st)
+    // An artist's page lists sections, not items: the page stands for its artist, so
+    // following, radio and the link work there.
+    listed_item(ui, st).or_else(|| match &st.top().screen {
+        Screen::Page { page } => page.artist.clone().map(Item::Artist),
+        _ => None,
+    })
 }
 
 /// The playlist the results list shows, if it's one of the user's.
@@ -288,9 +312,21 @@ pub(super) fn show_menu(ui: &Ui, state: &Rc<RefCell<State>>, on_queue: bool) {
     let enter = |label: &str| wx_utils::menu_label(label, "Enter");
     if !on_queue && matches!(st.top().screen, Screen::Page { .. }) {
         // A page's rows are its sections, which only open.
-        drop(st);
         let mut menu = Menu::builder().build();
         menu.append(ID_CTX_OPEN, &enter(s::CTX_OPEN), "", ItemKind::Normal);
+        // An artist's page: following the artist.
+        if let Screen::Page { page } = &st.top().screen
+            && let Some(artist) = &page.artist
+        {
+            let a = if st.favorites.contains(&Favorite::Artist(artist.id)) {
+                Action::RemoveFromCollection
+            } else {
+                Action::AddToCollection
+            };
+            menu.append_separator();
+            menu.append(action_id(a), &action_label(&st.keymap, a, st.queue.repeat), a.help(), ItemKind::Normal);
+        }
+        drop(st);
         ui.results.popup_menu(&mut menu, None);
         return;
     }
@@ -338,6 +374,13 @@ pub(super) fn show_menu(ui: &Ui, state: &Rc<RefCell<State>>, on_queue: bool) {
             second.push(MenuEntry::Plain(ID_CTX_MOVE_TO_FOLDER, s::CTX_MOVE_TO_FOLDER.to_owned()));
         }
         _ => {}
+    }
+    if let Item::Playlist(p) = &item
+        && p.owned
+        && !on_queue
+    {
+        second.push(MenuEntry::Action(Action::Edit));
+        second.push(MenuEntry::Plain(ID_CTX_DELETE_PLAYLIST, wx_utils::menu_label(s::CTX_DELETE_PLAYLIST, "Delete")));
     }
     if in_playlists {
         second.push(MenuEntry::Plain(ID_CTX_NEW_FOLDER, s::CTX_NEW_FOLDER.to_owned()));
@@ -442,6 +485,12 @@ pub(super) fn menu_command(ui: &Ui, state: &Rc<RefCell<State>>, id: i32) -> bool
             let item = listed_item(ui, &state.borrow());
             if let Some(Item::Folder(f)) = item {
                 later(ui, state, if id == ID_CTX_RENAME_FOLDER { Later::RenameFolder(f) } else { Later::DeleteFolder(f) });
+            }
+        }
+        ID_CTX_DELETE_PLAYLIST => {
+            let item = listed_item(ui, &state.borrow());
+            if let Some(Item::Playlist(p)) = item.filter(|i| matches!(i, Item::Playlist(p) if p.owned)) {
+                later(ui, state, Later::DeletePlaylist(p));
             }
         }
         ID_CTX_MOVE_TO_FOLDER => {
@@ -625,6 +674,35 @@ pub(super) fn act(ui: &Ui, state: &Rc<RefCell<State>>, action: Action) -> bool {
             say(ui, said, Some(Priority::High));
         }
         Action::RefreshCollection => go_to_collection(ui, state, true),
+        Action::Edit => {
+            let mut st = state.borrow_mut();
+            let item = if ui.queue.has_focus() { None } else { focused_item(ui, &st) };
+            match item {
+                Some(Item::Folder(folder)) => {
+                    drop(st);
+                    later(ui, state, Later::RenameFolder(folder));
+                }
+                Some(Item::Playlist(p)) if !p.owned => {
+                    drop(st);
+                    say(ui, s::EDIT_NOT_YOURS, Some(Priority::High));
+                }
+                item => {
+                    let playlist = match item {
+                        Some(Item::Playlist(p)) => Some(p),
+                        _ => own_playlist_shown(&st),
+                    };
+                    let Some(playlist) = playlist else {
+                        drop(st);
+                        say(ui, s::EDIT_NEEDS_PLAYLIST, Some(Priority::High));
+                        return true;
+                    };
+                    st.pending_edit = Some(playlist.uuid.clone());
+                    st.send(Command::PlaylistDetails(playlist));
+                    drop(st);
+                    say(ui, s::PLAYLIST_DETAILS_LOADING, None);
+                }
+            }
+        }
         Action::AddToCollection | Action::RemoveFromCollection => {
             let st = state.borrow();
             let Some(item) = focused_item(ui, &st) else {
@@ -632,7 +710,9 @@ pub(super) fn act(ui: &Ui, state: &Rc<RefCell<State>>, action: Action) -> bool {
                 return nothing_selected(ui);
             };
             match item.favorite() {
-                Some(fav) => st.send(Command::SetFavorite { item: fav, on: action == Action::AddToCollection }),
+                Some(fav) => {
+                    st.send(Command::SetFavorite { item: fav, on: action == Action::AddToCollection, name: item.name() })
+                }
                 None => {
                     let owned = matches!(item, Item::Playlist(_));
                     drop(st);
@@ -712,10 +792,18 @@ pub(super) fn remove_listed(ui: &Ui, state: &Rc<RefCell<State>>) {
         later(ui, state, Later::DeleteFolder(folder));
         return;
     }
+    if let Item::Playlist(p) = &item
+        && p.owned
+    {
+        let p = p.clone();
+        drop(st);
+        later(ui, state, Later::DeletePlaylist(p));
+        return;
+    }
     match &st.top().screen {
         Screen::Collection => {
             if let Some(fav) = item.favorite() {
-                st.send(Command::SetFavorite { item: fav, on: false });
+                st.send(Command::SetFavorite { item: fav, on: false, name: item.name() });
             }
         }
         Screen::Container { container: Container::Playlist(p), positions, .. } => {
@@ -828,6 +916,34 @@ fn delete_folder(ui: &Ui, state: &Rc<RefCell<State>>, folder: FolderItem) {
     }
 }
 
+/// A playlist's details came, to edit if they were asked for that.
+pub(super) fn playlist_details(ui: &Ui, state: &Rc<RefCell<State>>, playlist: PlaylistItem, details: PlaylistDetails) {
+    let mut st = state.borrow_mut();
+    if st.pending_edit.as_deref() == Some(playlist.uuid.as_str()) {
+        st.pending_edit = None;
+        drop(st);
+        later(ui, state, Later::EditPlaylist { playlist, details });
+    }
+}
+
+fn edit_playlist(ui: &Ui, state: &Rc<RefCell<State>>, playlist: PlaylistItem, details: PlaylistDetails) {
+    if let Some(to) = edit_playlist::show(&ui.frame, &details) {
+        state.borrow().send(Command::EditPlaylist { playlist, to });
+    }
+}
+
+fn delete_playlist(ui: &Ui, state: &Rc<RefCell<State>>, playlist: PlaylistItem) {
+    let answer = MessageDialog::builder(&ui.frame, &s::confirm_delete_playlist(&playlist), s::DELETE_PLAYLIST_TITLE)
+        .with_style(MessageDialogStyle::YesNo | MessageDialogStyle::NoDefault | MessageDialogStyle::IconQuestion)
+        .build()
+        .show_modal();
+    if answer == ID_YES {
+        let st = state.borrow();
+        let folder = shown_folder(&st).cloned();
+        st.send(Command::DeletePlaylist { playlist, folder });
+    }
+}
+
 /// Where to move a playlist: the top level unless it's there, the other folders, or a
 /// new one.
 fn move_to_folder(ui: &Ui, state: &Rc<RefCell<State>>, playlist: PlaylistItem) {
@@ -853,12 +969,17 @@ fn move_to_folder(ui: &Ui, state: &Rc<RefCell<State>>, playlist: PlaylistItem) {
     }
 }
 
+pub(super) fn folders_changed(ui: &Ui, state: &Rc<RefCell<State>>, change: FolderChange) {
+    folders_follow(ui, state, &change);
+    say(ui, &s::folder_changed(&change), Some(Priority::Medium));
+}
+
 /// A folder was made, renamed, deleted or filled: the playlists are read again, and a
 /// folder shown loses what moved out of it.
-pub(super) fn folders_changed(ui: &Ui, state: &Rc<RefCell<State>>, change: FolderChange) {
+fn folders_follow(ui: &Ui, state: &Rc<RefCell<State>>, change: &FolderChange) {
     let mut st = state.borrow_mut();
     let mut select = None;
-    match &change {
+    match change {
         FolderChange::Created { folder, .. } => {
             st.folders.push(folder.clone());
             select = Some(folder.id.clone());
@@ -895,38 +1016,230 @@ pub(super) fn folders_changed(ui: &Ui, state: &Rc<RefCell<State>>, change: Folde
     } else {
         st.collection.remove(&kind);
     }
-    drop(st);
-    say(ui, &s::folder_changed(&change), Some(Priority::Medium));
 }
 
-/// The collection changed: the known favorites follow, and so does its list. A removed
-/// item loses its row; an added one is listed when that list is next asked for.
 pub(super) fn favorite_set(ui: &Ui, state: &Rc<RefCell<State>>, item: Favorite, on: bool) {
+    collection_follows(ui, state, item, on);
+    say(ui, s::favorite_set(on), Some(Priority::Medium));
+}
+
+/// Rows kept to put back, at most.
+const MAX_UNLISTED: usize = 100;
+
+/// The collection changed: the known favorites follow, and so does its list. A removed
+/// item loses its row, kept in case it comes back; one that comes back gets it again,
+/// selected, and any other added one is listed when that list is next asked for.
+fn collection_follows(ui: &Ui, state: &Rc<RefCell<State>>, item: Favorite, on: bool) {
     let mut st = state.borrow_mut();
+    let st = &mut *st;
     let kind = item.kind();
-    let shown = shows_collection(&st, kind);
+    let shown = shows_collection(st, kind);
     if on {
-        st.favorites.insert(item);
-        if !shown {
-            st.collection.remove(&kind);
+        st.favorites.insert(item.clone());
+        let kept = st.unlisted.iter().rposition(|(f, ..)| *f == item).map(|i| st.unlisted.remove(i));
+        let row = match (kept, st.collection.get_mut(&kind)) {
+            (Some((_, at, row)), Some(listing)) => put_row_back(listing, at, row),
+            _ => None,
+        };
+        match row {
+            Some(row) if shown => {
+                st.stack[0].selection = row as u32;
+                fill_list(ui, st);
+            }
+            Some(_) => {}
+            None if !shown => {
+                st.collection.remove(&kind);
+            }
+            None => {}
         }
     } else {
         st.favorites.remove(&item);
-        if let Some(listing) = st.collection.get_mut(&kind) {
-            match (listing, &item) {
-                (Listing::Tracks(v), Favorite::Track(id)) => v.retain(|t| t.id != *id),
-                (Listing::Albums(v), Favorite::Album(id)) => v.retain(|a| a.id != *id),
-                (Listing::Artists(v), Favorite::Artist(id)) => v.retain(|a| a.id != *id),
-                (Listing::Playlists { playlists, .. }, Favorite::Playlist(id)) => playlists.retain(|p| p.uuid != *id),
-                _ => {}
+        if let Some(listing) = st.collection.get_mut(&kind)
+            && let Some((at, row)) = take_row(listing, &item)
+        {
+            if st.unlisted.len() >= MAX_UNLISTED {
+                st.unlisted.remove(0);
             }
+            st.unlisted.push((item, at, row));
         }
         if shown {
-            fill_list(ui, &mut st);
+            fill_list(ui, st);
         }
     }
+}
+
+/// Takes an item's row out of a collection list: where it was, and it alone in a listing.
+fn take_row(listing: &mut Listing, item: &Favorite) -> Option<(usize, Listing)> {
+    match (listing, item) {
+        (Listing::Tracks(v), Favorite::Track(id)) => {
+            let at = v.iter().position(|t| t.id == *id)?;
+            Some((at, Listing::Tracks(vec![v.remove(at)])))
+        }
+        (Listing::Albums(v), Favorite::Album(id)) => {
+            let at = v.iter().position(|a| a.id == *id)?;
+            Some((at, Listing::Albums(vec![v.remove(at)])))
+        }
+        (Listing::Artists(v), Favorite::Artist(id)) => {
+            let at = v.iter().position(|a| a.id == *id)?;
+            Some((at, Listing::Artists(vec![v.remove(at)])))
+        }
+        (Listing::Playlists { playlists, .. }, Favorite::Playlist(id)) => {
+            let at = playlists.iter().position(|p| p.uuid == *id)?;
+            Some((at, Listing::Playlists { folders: Vec::new(), playlists: vec![playlists.remove(at)] }))
+        }
+        _ => None,
+    }
+}
+
+/// Puts a row from [`take_row`] back where it was. Returns its row in the list as shown
+/// (playlists come after the folders).
+fn put_row_back(listing: &mut Listing, at: usize, row: Listing) -> Option<usize> {
+    fn insert<T>(v: &mut Vec<T>, at: usize, row: Vec<T>) -> usize {
+        let at = at.min(v.len());
+        v.splice(at..at, row);
+        at
+    }
+    match (listing, row) {
+        (Listing::Tracks(v), Listing::Tracks(r)) => Some(insert(v, at, r)),
+        (Listing::Albums(v), Listing::Albums(r)) => Some(insert(v, at, r)),
+        (Listing::Artists(v), Listing::Artists(r)) => Some(insert(v, at, r)),
+        (Listing::Playlists { folders, playlists }, Listing::Playlists { playlists: r, .. }) => {
+            Some(folders.len() + insert(playlists, at, r))
+        }
+        _ => None,
+    }
+}
+
+/// Undo, Redo or an edit changed something: the lists follow, as for the change itself.
+/// The caller says what happened.
+pub(super) fn applied(ui: &Ui, state: &Rc<RefCell<State>>, what: Applied) {
+    match what {
+        Applied::Favorite { item, on, .. } => collection_follows(ui, state, item, on),
+        Applied::TracksIn { playlist, tracks } => playlist_rows_back(ui, state, &playlist, &tracks),
+        Applied::TracksOut { playlist, positions, .. } => playlist_rows_gone(ui, state, &playlist, &positions),
+        Applied::Folder(change) => folders_follow(ui, state, &change),
+        Applied::PlaylistEdited { playlist, .. } => playlist_retitled(ui, state, &playlist),
+        Applied::PlaylistMade { playlist, folder } => playlist_back(ui, state, playlist, folder),
+        Applied::PlaylistDeleted { playlist } => playlist_gone(ui, state, &playlist),
+        // The queue's own event shows it.
+        Applied::QueueIn(_) | Applied::QueueOut(_) => {}
+    }
+}
+
+/// A playlist of the user's has a new name: every list that shows it follows.
+fn playlist_retitled(ui: &Ui, state: &Rc<RefCell<State>>, playlist: &PlaylistItem) {
+    let mut st = state.borrow_mut();
+    let retitle = |p: &mut PlaylistItem| {
+        if p.uuid == playlist.uuid {
+            p.title.clone_from(&playlist.title);
+        }
+    };
+    for place in &mut st.stack {
+        match &mut place.screen {
+            Screen::Section { entries, .. } => {
+                for e in entries {
+                    if let Entry::Playlist(p) = e {
+                        retitle(p);
+                    }
+                }
+            }
+            Screen::Container { container: Container::Playlist(p), .. } => retitle(p),
+            _ => {}
+        }
+    }
+    if let Some(Listing::Playlists { playlists, .. }) = st.collection.get_mut(&CollectionKind::Playlists) {
+        playlists.iter_mut().for_each(retitle);
+    }
+    if let Some(r) = st.results.as_mut() {
+        r.playlists.iter_mut().for_each(retitle);
+    }
+    fill_list(ui, &mut st);
+}
+
+/// A playlist of the user's is gone: so are its rows, and the playlist itself if it's open.
+fn playlist_gone(ui: &Ui, state: &Rc<RefCell<State>>, playlist: &PlaylistItem) {
+    let mut st = state.borrow_mut();
+    let st = &mut *st;
+    for place in &mut st.stack {
+        if let Screen::Section { entries, .. } = &mut place.screen {
+            entries.retain(|e| !matches!(e, Entry::Playlist(p) if p.uuid == playlist.uuid));
+        }
+    }
+    if let Some(Listing::Playlists { playlists, .. }) = st.collection.get_mut(&CollectionKind::Playlists) {
+        playlists.retain(|p| p.uuid != playlist.uuid);
+    }
+    if let Some(r) = st.results.as_mut() {
+        r.playlists.retain(|p| p.uuid != playlist.uuid);
+    }
+    if st.stack.len() > 1
+        && matches!(&st.top().screen, Screen::Container { container: Container::Playlist(p), .. } if p.uuid == playlist.uuid)
+    {
+        st.stack.pop();
+    }
+    fill_list(ui, st);
+}
+
+/// A playlist of the user's was made again (by Undo): it's listed at the top of its folder,
+/// or of the playlists, newest first as TIDAL lists them, and selected if that's shown.
+fn playlist_back(ui: &Ui, state: &Rc<RefCell<State>>, playlist: PlaylistItem, folder: Option<FolderItem>) {
+    let mut st = state.borrow_mut();
+    let st = &mut *st;
+    match &folder {
+        None => {
+            if let Some(Listing::Playlists { folders, playlists }) = st.collection.get_mut(&CollectionKind::Playlists) {
+                let row = folders.len();
+                playlists.insert(0, playlist);
+                if shows_collection(st, CollectionKind::Playlists) {
+                    st.stack[0].selection = row as u32;
+                    fill_list(ui, st);
+                }
+            }
+        }
+        Some(f) => {
+            let count = |folders: &mut Vec<FolderItem>| {
+                folders.iter_mut().filter(|x| x.id == f.id).for_each(|x| x.count += 1);
+            };
+            count(&mut st.folders);
+            if let Some(Listing::Playlists { folders, .. }) = st.collection.get_mut(&CollectionKind::Playlists) {
+                count(folders);
+            }
+            if let Some(Place { screen: Screen::Section { entries, folder: Some(shown), .. }, selection }) = st.stack.last_mut()
+                && shown.id == f.id
+            {
+                entries.insert(0, Entry::Playlist(playlist));
+                *selection = 0;
+            }
+            fill_list(ui, st);
+        }
+    }
+}
+
+/// Tracks went back into one of the user's playlists: the playlist, if shown, gets their
+/// rows back, the first of them selected.
+fn playlist_rows_back(ui: &Ui, state: &Rc<RefCell<State>>, playlist: &PlaylistItem, back: &[(usize, TrackItem)]) {
+    let mut st = state.borrow_mut();
+    if let Some(Place { screen: Screen::Container { container: Container::Playlist(p), tracks, positions }, selection }) =
+        st.stack.last_mut()
+        && p.uuid == playlist.uuid
+    {
+        // Lowest first, as they went back in.
+        let mut first = None;
+        for (index, track) in back {
+            for at in positions.iter_mut().filter(|at| **at >= *index) {
+                *at += 1;
+            }
+            let row = positions.iter().position(|at| *at > *index).unwrap_or(positions.len());
+            positions.insert(row, *index);
+            tracks.insert(row, track.clone());
+            first.get_or_insert(row);
+        }
+        if let Some(row) = first {
+            *selection = row as u32;
+        }
+        fill_list(ui, &mut st);
+    }
     drop(st);
-    say(ui, s::favorite_set(on), Some(Priority::Medium));
+    playlists_changed(state);
 }
 
 /// A part of the collection arrived: it's kept, shown if it's the part showing, and what
@@ -972,7 +1285,6 @@ pub(super) fn collection_opened(ui: &Ui, state: &Rc<RefCell<State>>, kind: Colle
     }
 }
 
-/// A track left one of the user's playlists: the playlist, if shown, loses the row.
 pub(super) fn removed_from_playlist(
     ui: &Ui,
     state: &Rc<RefCell<State>>,
@@ -980,6 +1292,12 @@ pub(super) fn removed_from_playlist(
     removed: &[usize],
     priority: Option<Priority>,
 ) {
+    playlist_rows_gone(ui, state, playlist, removed);
+    say(ui, &s::removed_from_playlist(playlist), priority);
+}
+
+/// Tracks left one of the user's playlists: the playlist, if shown, loses their rows.
+fn playlist_rows_gone(ui: &Ui, state: &Rc<RefCell<State>>, playlist: &PlaylistItem, removed: &[usize]) {
     let mut st = state.borrow_mut();
     if let Some(Place { screen: Screen::Container { container: Container::Playlist(p), tracks, positions }, .. }) =
         st.stack.last_mut()
@@ -1005,5 +1323,4 @@ pub(super) fn removed_from_playlist(
     }
     drop(st);
     playlists_changed(state);
-    say(ui, &s::removed_from_playlist(playlist), priority);
 }

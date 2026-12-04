@@ -16,6 +16,38 @@ impl TidalClient {
         request.with_base_url(crate::urls::API_V2_LOCATION).send_raw().await
     }
 
+    /// Any v1 (or, with `v2`, v2) write this crate has no call for: query `params`, a
+    /// form body of `form`, and with `etag` an `If-None-Match` header. Returns the body as
+    /// text. (Tidality's addition: editing and reordering playlists.)
+    pub async fn send_any(
+        &self,
+        method: reqwest::Method,
+        path: impl Into<String>,
+        v2: bool,
+        params: &[(&str, String)],
+        form: &[(&str, String)],
+        etag: Option<&str>,
+    ) -> Result<String, TidalError> {
+        let mut request = self.request(method, path).with_country_code();
+        for (key, value) in params {
+            request = request.with_param(*key, value.clone());
+        }
+        for (key, value) in form {
+            request = request.with_form_param(*key, value.clone());
+        }
+        if let Some(etag) = etag {
+            let mut headers = reqwest::header::HeaderMap::new();
+            let value = reqwest::header::HeaderValue::from_str(etag)
+                .map_err(|e| TidalError::InvalidArgument(format!("invalid etag header value: {e}")))?;
+            headers.insert(reqwest::header::IF_NONE_MATCH, value);
+            request = request.with_headers(headers);
+        }
+        if v2 {
+            request = request.with_base_url(crate::urls::API_V2_LOCATION);
+        }
+        request.send_raw().await
+    }
+
     pub async fn get_any_json(
         &self,
         path: impl Into<String>,

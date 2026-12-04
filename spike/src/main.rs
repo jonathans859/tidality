@@ -46,10 +46,11 @@ tidality-spike <command>
                                Request all four tiers and report what TIDAL returns.
   devices                      List the output devices.
   play <track-id> <tier> [--session S] [--volume V] [--script SCRIPT] [--seconds N]
-       [--device NAME] [--exclusive]
+       [--device NAME]
                                Play LOW|HIGH|LOSSLESS|HI_RES_LOSSLESS.
                                SCRIPT: comma list of at_seconds:action, actions are
-                               seek=SECS, fwd=SECS, back=SECS, pause, resume, stop.
+                               seek=SECS, fwd=SECS, back=SECS, pause, resume, stop,
+                               device=NAME (or device=default).
 
   bench <track-id> <tier> [--session S]
                                Decode the whole track without output, as fast as possible.
@@ -270,17 +271,45 @@ async fn main() -> Result<()> {
                     }))
                     .await?;
                 println!("order: {:?}", tracks.iter().map(|t| t.id).collect::<Vec<_>>());
-                println!("remove index 0 claiming track {b} (wrong): {}", session.remove_from_playlist(&uuid, 0, b).await?);
-                println!("remove index 0 as track {a}: {}", session.remove_from_playlist(&uuid, 0, a).await?);
-                let tracks = session
-                    .container_tracks(&tidality_core::Container::Playlist(tidality_core::PlaylistItem {
-                        uuid: uuid.clone(),
-                        title: String::new(),
-                        track_count: None,
-                        owned: true,
-                    }))
-                    .await?;
-                println!("left: {:?}", tracks.iter().map(|t| t.id).collect::<Vec<_>>());
+                println!("remove index 0 claiming track {b} (wrong): {}", session.remove_from_playlist(&uuid, 0, b).await?.is_some());
+                println!("remove index 0 as track {a}: {}", session.remove_from_playlist(&uuid, 0, a).await?.is_some());
+                let order = || async {
+                    let tracks = session
+                        .container_tracks(&tidality_core::Container::Playlist(tidality_core::PlaylistItem {
+                            uuid: uuid.clone(),
+                            title: String::new(),
+                            track_count: None,
+                            owned: true,
+                        }))
+                        .await?;
+                    anyhow::Ok(tracks.iter().map(|t| t.id).collect::<Vec<_>>())
+                };
+                println!("left: {:?}", order().await?);
+                // What Undo does: back at index 0, before the other.
+                session.insert_into_playlist(&uuid, 0, &[a]).await?;
+                println!("put {a} back at 0: {:?}", order().await?);
+                // Past the end: at the end.
+                session.insert_into_playlist(&uuid, 99, &[a]).await?;
+                println!("put {a} at 99: {:?}", order().await?);
+                // Editing: name, description (two lines), public, and back.
+                let before = session.playlist_details(&uuid).await?;
+                println!("details: {before:?}");
+                let to = tidality_core::PlaylistDetails {
+                    title: "Tidality test renamed".to_owned(),
+                    description: "line one\nline two".to_owned(),
+                    public: !before.public,
+                };
+                session.edit_playlist(&uuid, &before, &to).await?;
+                println!("edited: {:?}", session.playlist_details(&uuid).await?);
+                session.edit_playlist(&uuid, &to, &before).await?;
+                println!("edited back: {:?}", session.playlist_details(&uuid).await?);
+                // What Undo of a delete does: a copy with the tracks in order.
+                let (copy, filled) = session.make_playlist(&to, None, &[b, a, b]).await?;
+                println!("copy {}: filled {:?}, {:?}", copy.uuid, filled.map_err(|e| e.to_string()), session.playlist_details(&copy.uuid).await?);
+                let copied = session.container_tracks(&tidality_core::Container::Playlist(copy.clone())).await?;
+                println!("copy's order: {:?}", copied.iter().map(|t| t.id).collect::<Vec<_>>());
+                session.delete_playlist(&copy.uuid).await?;
+                println!("copy deleted");
                 anyhow::Ok(())
             }
             .await;
@@ -612,7 +641,6 @@ async fn main() -> Result<()> {
             let seconds: Option<u64> = arg_value(&args, "--seconds").map(|v| v.parse()).transpose()?;
             let prefs = tidality_player::OutputPrefs {
                 device: arg_value(&args, "--device"),
-                exclusive: args.iter().any(|a| a == "--exclusive"),
             };
             play::run(&session, id, tier, volume, &prefs, &script, seconds.map(Duration::from_secs)).await?;
         }

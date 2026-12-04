@@ -13,20 +13,23 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc as std_mpsc;
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use tidality_player::queue::{Queue, Repeat};
-use tidality_player::{ExclusiveFailure, Inspection, InspectionSlot, Manifest, OutputPrefs, Playback, Source};
+use tidality_player::{Inspection, InspectionSlot, Manifest, OutputPrefs, Playback, Source};
 use tokio::sync::{RwLock, Semaphore, mpsc};
 
 use crate::vault::Vault;
+use undo::{Change, History};
+
+mod undo;
 
 use crate::catalog::{
-    CollectionKind, Container, Entry, Favorite, FolderItem, Listing, Page, PageRef, PlaylistChoice, PlaylistItem, RadioSeed,
+    CollectionKind, Container, Entry, Favorite, FolderItem, Listing, Page, PageRef, PlaylistChoice, PlaylistDetails, PlaylistItem, RadioSeed,
     SearchResults, Section, TrackItem,
 };
 use crate::discover::Resolved;
@@ -45,6 +48,8 @@ const SEARCH_LIMIT: u32 = 50;
 const MAX_REQUESTS: usize = 2;
 /// How often the audio thread looks at a playing track when nothing else happens.
 const AUDIO_TICK: Duration = Duration::from_millis(100);
+/// How often to look whether the chosen output device is back, while playing elsewhere.
+const LOOK_FOR_DEVICE: Duration = Duration::from_secs(3);
 /// How long before a track ends the next one is resolved and opened.
 pub const PRELOAD_SECS: f64 = 20.0;
 /// Previous goes back a track only this close to the start; later it restarts the track.
@@ -93,8 +98,9 @@ pub enum Command {
     PlayContainer(Container),
     /// Lists part of the collection. Answered by [`Event::CollectionOpened`].
     OpenCollection { request: u64, kind: CollectionKind },
-    /// Adds to or removes from the collection. Answered by [`Event::FavoriteSet`].
-    SetFavorite { item: Favorite, on: bool },
+    /// Adds to or removes from the collection. Answered by [`Event::FavoriteSet`]. `name`
+    /// is what it's called, for saying what Undo took back.
+    SetFavorite { item: Favorite, on: bool, name: String },
     /// Lists the user's own playlists, and with `check`, where those tracks are in them
     /// already. Answered by [`Event::OwnPlaylists`].
     ListOwnPlaylists { check: Option<TrackSource> },
@@ -124,6 +130,20 @@ pub enum Command {
     /// Removes every entry but the current one.
     /// Empties the queue; with `keep_current`, all but the track playing.
     ClearQueue { keep_current: bool },
+    /// Takes back the last change to the collection, a playlist, a folder or the queue
+    /// that hasn't been taken back yet. Answered by [`Event::Undone`] or
+    /// [`Event::CantUndo`].
+    Undo,
+    /// Makes again the last change Undo took back, as [`Command::Undo`].
+    Redo,
+    /// Reads what can be edited of one of the user's playlists. Answered by
+    /// [`Event::PlaylistDetails`].
+    PlaylistDetails(PlaylistItem),
+    /// Answered by [`Event::Changed`], like the one below.
+    EditPlaylist { playlist: PlaylistItem, to: PlaylistDetails },
+    /// Deletes one of the user's playlists. `folder`: the one it's in, for Undo to make it
+    /// again there.
+    DeletePlaylist { playlist: PlaylistItem, folder: Option<FolderItem> },
     Next,
     /// Back a track, or to the start of this one when it has played a few seconds.
     Previous,
@@ -187,10 +207,16 @@ pub struct AudioOutput {
     /// The rate the device itself runs at. When it differs from the stream's, the system
     /// resamples (Windows in shared mode).
     pub device_rate: u32,
-    /// Bits per sample in exclusive mode; `None` in shared mode.
-    pub exclusive_bits: Option<u16>,
-    /// Exclusive mode was asked for and couldn't be had: why.
-    pub exclusive_failed: Option<ExclusiveFailure>,
+}
+
+/// The sound moved to another device while a track played, or couldn't.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OutputChange {
+    /// `gone` names the device it played on, when that one went away (unplugged, or no
+    /// longer the default).
+    Moved { to: AudioOutput, gone: Option<String> },
+    /// The device chosen in the settings couldn't be opened; the sound stays where it was.
+    Failed { device: Option<String>, reason: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -234,6 +260,37 @@ pub enum FolderChange {
     /// `moved`: its playlists, now at the top.
     Deleted { folder: FolderItem, moved: usize },
     Moved { playlists: Vec<PlaylistItem>, to: Option<FolderItem> },
+}
+
+/// A change made by Undo, Redo or [`Command::EditPlaylist`] and the like, as done.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Applied {
+    /// `on`: whether it's in the collection now.
+    Favorite { item: Favorite, on: bool, name: String },
+    /// Tracks put into a playlist at these positions, lowest first.
+    TracksIn { playlist: PlaylistItem, tracks: Vec<(usize, TrackItem)> },
+    /// Tracks taken out of a playlist. `positions` as they were, highest first, as
+    /// [`Event::RemovedTracks`] has them; `tracks` lowest first.
+    TracksOut { playlist: PlaylistItem, positions: Vec<usize>, tracks: Vec<TrackItem> },
+    /// A folder made again (with a new id) with its playlists, deleted, or renamed.
+    Folder(FolderChange),
+    /// `playlist` has its new title.
+    PlaylistEdited { playlist: PlaylistItem, from: PlaylistDetails, to: PlaylistDetails },
+    /// Made again from a copy, in `folder` or at the top; `track_count` says how many
+    /// tracks went back in.
+    PlaylistMade { playlist: PlaylistItem, folder: Option<FolderItem> },
+    PlaylistDeleted { playlist: PlaylistItem },
+    /// Entries back in the queue, where they were.
+    QueueIn(Vec<TrackItem>),
+    QueueOut(Vec<TrackItem>),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CantUndo {
+    /// Nothing left to undo (or redo).
+    Nothing,
+    /// A change is still on its way to TIDAL; undoing now would take back the one before.
+    Busy,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -300,10 +357,17 @@ pub enum Event {
     AddedToPlaylist { playlist: PlaylistItem, count: usize, length: u64 },
     PlaylistCreated(PlaylistItem),
     RemovedFromPlaylist { playlist: PlaylistItem, index: usize, track: TrackItem },
+    /// Undo (or with `redo`, Redo) did this.
+    Undone { redo: bool, what: Applied },
+    CantUndo { redo: bool, why: CantUndo },
+    /// A change asked for by a command that says it's answered so.
+    Changed(Applied),
+    PlaylistDetails { playlist: PlaylistItem, details: PlaylistDetails },
     /// A play request was accepted; sound follows with [`Event::Playing`].
     Loading(TrackItem),
     /// A track started to be heard, by request or by the queue moving on.
     Playing(NowPlaying),
+    Output(OutputChange),
     Paused(bool),
     /// Playback stopped because the front end asked.
     Stopped,
@@ -428,6 +492,22 @@ enum Msg {
 /// `own_playlists_stamped`, and (position, track id) of each track.
 type PlaylistContents = HashMap<String, (String, Vec<(usize, u64)>)>;
 
+/// Held while a change Undo could take back is on its way to TIDAL.
+struct Pending(Arc<Shared>);
+
+impl Pending {
+    fn start(shared: &Arc<Shared>) -> Self {
+        shared.pending.fetch_add(1, Ordering::SeqCst);
+        Self(shared.clone())
+    }
+}
+
+impl Drop for Pending {
+    fn drop(&mut self) {
+        self.0.pending.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 struct Shared {
     dir: PathBuf,
     sink: Arc<dyn EventSink>,
@@ -440,6 +520,10 @@ struct Shared {
     contents: std::sync::Mutex<PlaylistContents>,
     /// `None` when its HTTP client couldn't be made.
     lyrics: Option<LyricsSearcher>,
+    /// What Undo and Redo can do, the latest last.
+    history: std::sync::Mutex<History>,
+    /// Changes Undo could take back still on their way.
+    pending: AtomicUsize,
 }
 
 impl Shared {
@@ -479,6 +563,10 @@ struct Core {
     position_ms: Arc<AtomicU64>,
     /// Where to start the entry that was playing when Tidality last closed, in seconds.
     resume: Option<(u64, f64)>,
+    /// The queue entry being heard, even after it left the queue.
+    heard: Option<u64>,
+    /// The last undo sent to TIDAL. The next waits for it, so they happen in order.
+    undo_task: Option<tokio::task::JoinHandle<()>>,
 }
 
 /// The queue as it was when Tidality last closed.
@@ -538,6 +626,8 @@ async fn run(
                 None
             }
         },
+        history: std::sync::Mutex::new(History::default()),
+        pending: AtomicUsize::new(0),
     });
     let mut core = Core {
         shared,
@@ -553,6 +643,8 @@ async fn run(
         skipped: 0,
         position_ms,
         resume,
+        heard: None,
+        undo_task: None,
     };
     core.start_up().await;
     if !core.queue.is_empty() {
@@ -568,7 +660,7 @@ async fn run(
             }
             Msg::ContainerTracks { tracks, next: Some(next) } => core.add(tracks, next),
             Msg::ContainerTracks { tracks, next: None } => {
-                if let Some(id) = core.queue.replace(tracks, 0) {
+                if let Some(id) = core.replace_queue(tracks, 0) {
                     core.skipped = 0;
                     core.play_entry(id, false);
                 } else {
@@ -683,6 +775,7 @@ impl Core {
                 self.cancel_login();
                 self.stop();
                 self.session = None;
+                self.shared.history.lock().unwrap().clear();
                 self.queue.replace(Vec::new(), 0);
                 self.emit_queue();
                 for name in std::iter::once(SESSION_FILE).chain(OLD_SESSION_FILES) {
@@ -818,6 +911,7 @@ impl Core {
                                     title: track.title.clone(),
                                     sections: vec![Section { title: String::new(), entries: vec![Entry::Track(track)], more: None }],
                                     bio: None,
+                                    artist: None,
                                 },
                             },
                         })
@@ -830,7 +924,7 @@ impl Core {
                 });
             }
             Command::PlayTracks { tracks, start } => {
-                if let Some(id) = self.queue.replace(tracks, start) {
+                if let Some(id) = self.replace_queue(tracks, start) {
                     self.skipped = 0;
                     self.play_entry(id, false);
                 } else {
@@ -878,10 +972,12 @@ impl Core {
                     }
                 });
             }
-            Command::SetFavorite { item, on } => {
+            Command::SetFavorite { item, on, name } => {
                 let Some(session) = self.session.clone() else { return };
                 let shared = self.shared.clone();
+                let pending = Pending::start(&shared);
                 tokio::spawn(async move {
+                    let _pending = pending;
                     let result = async {
                         let s = fresh(&shared, &session).await?;
                         let _permit = shared.throttle.acquire().await;
@@ -889,7 +985,10 @@ impl Core {
                     }
                     .await;
                     match result {
-                        Ok(()) => shared.emit(Event::FavoriteSet { item, on }),
+                        Ok(()) => {
+                            shared.record(Change::SetFavorite { item: item.clone(), on: !on, name });
+                            shared.emit(Event::FavoriteSet { item, on });
+                        }
                         Err(e) => shared.fail(Failure::Collection(e)),
                     }
                 });
@@ -907,10 +1006,13 @@ impl Core {
             Command::RemoveTracksFromPlaylist { playlist, mut found } => {
                 let Some(session) = self.session.clone() else { return };
                 let shared = self.shared.clone();
+                let pending = Pending::start(&shared);
                 tokio::spawn(async move {
+                    let _pending = pending;
                     // Highest first, so the positions still to go don't shift.
                     found.sort_unstable_by_key(|f| std::cmp::Reverse(f.0));
                     let mut positions = Vec::new();
+                    let mut removed = Vec::new();
                     let mut failure = None;
                     for (index, track) in found {
                         let result = async {
@@ -920,8 +1022,11 @@ impl Core {
                         }
                         .await;
                         match result {
-                            Ok(true) => positions.push(index),
-                            Ok(false) => {
+                            Ok(Some(track)) => {
+                                positions.push(index);
+                                removed.push((index, track));
+                            }
+                            Ok(None) => {
                                 failure = Some(Failure::PlaylistChanged { playlist: playlist.clone() });
                                 break;
                             }
@@ -932,6 +1037,8 @@ impl Core {
                         }
                     }
                     if !positions.is_empty() {
+                        removed.reverse();
+                        shared.record(Change::InsertTracks { playlist: playlist.clone(), tracks: removed });
                         shared.emit(Event::RemovedTracks { playlist, positions });
                     }
                     if let Some(f) = failure {
@@ -946,30 +1053,45 @@ impl Core {
                         let uuids: Vec<String> = playlists.iter().map(|p| p.uuid.clone()).collect();
                         s.move_to_folder(&uuids, Some(&folder.id)).await?;
                     }
-                    Ok(FolderChange::Created { folder, playlists })
+                    Ok((FolderChange::Created { folder, playlists }, None))
                 })
             }),
             Command::RenameFolder { folder, name } => self.folder_write(move |s| {
-                Box::pin(async move { s.rename_folder(&folder.id, &name).await.map(|()| FolderChange::Renamed { folder, name }) })
+                Box::pin(async move {
+                    s.rename_folder(&folder.id, &name).await?;
+                    let back = Change::RenameFolder { folder: FolderItem { name: name.clone(), ..folder.clone() }, name: folder.name.clone() };
+                    Ok((FolderChange::Renamed { folder, name }, Some(back)))
+                })
             }),
             Command::DeleteFolder(folder) => self.folder_write(move |s| {
-                Box::pin(async move { s.delete_folder(&folder.id).await.map(|moved| FolderChange::Deleted { folder, moved }) })
+                Box::pin(async move {
+                    let playlists = s.delete_folder(&folder.id).await?;
+                    let change = FolderChange::Deleted { folder: folder.clone(), moved: playlists.len() };
+                    Ok((change, Some(Change::MakeFolder { name: folder.name, playlists, was: Some(folder.id) })))
+                })
             }),
             Command::MoveToFolder { playlists, to } => self.folder_write(move |s| {
                 Box::pin(async move {
                     let uuids: Vec<String> = playlists.iter().map(|p| p.uuid.clone()).collect();
-                    s.move_to_folder(&uuids, to.as_ref().map(|f| f.id.as_str())).await.map(|()| FolderChange::Moved { playlists, to })
+                    s.move_to_folder(&uuids, to.as_ref().map(|f| f.id.as_str())).await?;
+                    Ok((FolderChange::Moved { playlists, to }, None))
                 })
             }),
             Command::AddToPlaylist { playlist, tracks } => {
                 let Some(session) = self.session.clone() else { return };
                 let shared = self.shared.clone();
-                tokio::spawn(async move { add_to_playlist(&shared, &session, playlist, tracks).await });
+                let pending = Pending::start(&shared);
+                tokio::spawn(async move {
+                    let _pending = pending;
+                    add_to_playlist(&shared, &session, playlist, tracks).await;
+                });
             }
             Command::CreatePlaylist { title, tracks } => {
                 let Some(session) = self.session.clone() else { return };
                 let shared = self.shared.clone();
+                let pending = Pending::start(&shared);
                 tokio::spawn(async move {
+                    let _pending = pending;
                     let result = async {
                         let s = fresh(&shared, &session).await?;
                         let _permit = shared.throttle.acquire().await;
@@ -978,6 +1100,7 @@ impl Core {
                     .await;
                     match result {
                         Ok(playlist) => {
+                            shared.record(Change::DeletePlaylist { playlist: playlist.clone(), folder: None });
                             shared.emit(Event::PlaylistCreated(playlist.clone()));
                             if let Some(tracks) = tracks {
                                 add_to_playlist(&shared, &session, playlist, tracks).await;
@@ -990,7 +1113,9 @@ impl Core {
             Command::RemoveFromPlaylist { playlist, index, track } => {
                 let Some(session) = self.session.clone() else { return };
                 let shared = self.shared.clone();
+                let pending = Pending::start(&shared);
                 tokio::spawn(async move {
+                    let _pending = pending;
                     let result = async {
                         let s = fresh(&shared, &session).await?;
                         let _permit = shared.throttle.acquire().await;
@@ -998,8 +1123,11 @@ impl Core {
                     }
                     .await;
                     match result {
-                        Ok(true) => shared.emit(Event::RemovedFromPlaylist { playlist, index, track }),
-                        Ok(false) => shared.fail(Failure::PlaylistChanged { playlist }),
+                        Ok(Some(_)) => {
+                            shared.record(Change::InsertTracks { playlist: playlist.clone(), tracks: vec![(index, track.clone())] });
+                            shared.emit(Event::RemovedFromPlaylist { playlist, index, track });
+                        }
+                        Ok(None) => shared.fail(Failure::PlaylistChanged { playlist }),
                         Err(e) => shared.fail(Failure::Collection(e)),
                     }
                 });
@@ -1012,18 +1140,36 @@ impl Core {
             }
             Command::RemoveEntry(id) => {
                 // The track playing plays on; the queue just no longer holds it.
-                if self.queue.remove(id).is_some() {
-                    self.queue_changed();
-                }
+                self.take_from_queue(&[id]);
             }
             Command::ClearQueue { keep_current } => {
-                if keep_current {
-                    self.queue.clear_others();
+                let ids = if keep_current {
+                    self.queue.others()
                 } else {
-                    self.queue.clear();
-                }
-                self.queue_changed();
+                    self.queue.entries().iter().map(|e| e.id).collect()
+                };
+                self.take_from_queue(&ids);
             }
+            Command::Undo => self.step(false),
+            Command::Redo => self.step(true),
+            Command::PlaylistDetails(playlist) => {
+                let Some(session) = self.session.clone() else { return };
+                let shared = self.shared.clone();
+                tokio::spawn(async move {
+                    let result = async {
+                        let s = fresh(&shared, &session).await?;
+                        let _permit = shared.throttle.acquire().await;
+                        s.playlist_details(&playlist.uuid).await.map_err(|e| e.to_string())
+                    }
+                    .await;
+                    match result {
+                        Ok(details) => shared.emit(Event::PlaylistDetails { playlist, details }),
+                        Err(e) => shared.fail(Failure::Open(e)),
+                    }
+                });
+            }
+            Command::EditPlaylist { playlist, to } => self.change(Change::EditPlaylist { playlist, to }),
+            Command::DeletePlaylist { playlist, folder } => self.change(Change::DeletePlaylist { playlist, folder }),
             Command::Next => match self.queue.after_current() {
                 Some(id) => {
                     self.skipped = 0;
@@ -1085,7 +1231,6 @@ impl Core {
             }
             Command::SetOutput(prefs) => {
                 self.settings.output_device = prefs.device.clone();
-                self.settings.exclusive = prefs.exclusive;
                 let _ = self.shared.audio.send(AudioCmd::Output(prefs));
                 self.save_settings();
             }
@@ -1201,6 +1346,7 @@ impl Core {
             return;
         }
         self.skipped = 0;
+        self.heard = Some(entry);
         if self.preload.is_some_and(|(_, e)| e == entry) {
             self.preload = None;
         }
@@ -1246,6 +1392,7 @@ impl Core {
                 if let Some(entry) = self.queue.current() {
                     self.shared.emit(Event::Finished(entry.item.clone()));
                 }
+                self.heard = None;
                 self.queue.leave_current();
                 self.emit_queue();
             }
@@ -1296,6 +1443,7 @@ impl Core {
 
     fn stop(&mut self) {
         self.shared.play_seq.fetch_add(1, Ordering::SeqCst);
+        self.heard = None;
         self.preload = None;
         let _ = self.shared.audio.send(AudioCmd::Stop);
     }
@@ -1316,15 +1464,22 @@ impl Core {
     }
 
     /// Runs one change to the playlist folders and reports it.
+    /// Runs one change to the playlist folders and reports it, and keeps it for Undo if
+    /// the work says how to take it back.
     fn folder_write<F>(&self, work: F)
     where
-        F: for<'a> FnOnce(&'a Session) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<FolderChange, crate::TidalError>> + Send + 'a>>
-            + Send
+        F: for<'a> FnOnce(
+                &'a Session,
+            ) -> std::pin::Pin<
+                Box<dyn std::future::Future<Output = Result<(FolderChange, Option<Change>), crate::TidalError>> + Send + 'a>,
+            > + Send
             + 'static,
     {
         let Some(session) = self.session.clone() else { return };
         let shared = self.shared.clone();
+        let pending = Pending::start(&shared);
         tokio::spawn(async move {
+            let _pending = pending;
             let result = async {
                 let s = fresh(&shared, &session).await?;
                 let _permit = shared.throttle.acquire().await;
@@ -1332,7 +1487,12 @@ impl Core {
             }
             .await;
             match result {
-                Ok(change) => shared.emit(Event::FoldersChanged(change)),
+                Ok((change, back)) => {
+                    if let Some(back) = back {
+                        shared.record(back);
+                    }
+                    shared.emit(Event::FoldersChanged(change));
+                }
                 Err(e) => shared.fail(Failure::Collection(e)),
             }
         });
@@ -1366,7 +1526,12 @@ async fn add_to_playlist(shared: &Shared, session: &RwLock<Session>, playlist: P
     }
     .await;
     match result {
-        Ok(length) => shared.emit(Event::AddedToPlaylist { playlist, count: ids.len(), length }),
+        Ok(length) => {
+            let at = (length as usize).saturating_sub(tracks.len());
+            let tracks = tracks.into_iter().enumerate().map(|(i, t)| (at + i, t)).collect();
+            shared.record(Change::RemoveTracks { playlist: playlist.clone(), tracks });
+            shared.emit(Event::AddedToPlaylist { playlist, count: ids.len(), length });
+        }
         Err(e) => shared.fail(Failure::Collection(e)),
     }
 }
@@ -1522,7 +1687,7 @@ async fn account(session: &Session) -> Account {
 }
 
 fn output_prefs(settings: &Settings) -> OutputPrefs {
-    OutputPrefs { device: settings.output_device.clone(), exclusive: settings.exclusive }
+    OutputPrefs { device: settings.output_device.clone() }
 }
 
 fn load_credentials(dir: &Path) -> Result<Option<Credentials>, String> {
@@ -1648,6 +1813,8 @@ struct Audio {
     paused: bool,
     volume: f32,
     prefs: OutputPrefs,
+    /// When it last looked whether the chosen device is back, while playing elsewhere.
+    looked_for_device: Instant,
     seq: u64,
 }
 
@@ -1665,6 +1832,7 @@ impl Default for Audio {
             paused: false,
             volume: 0.5,
             prefs: OutputPrefs::default(),
+            looked_for_device: Instant::now(),
             seq: 0,
         }
     }
@@ -1731,7 +1899,15 @@ impl Audio {
                         self.sink.send(Event::Stopped);
                     }
                 }
-                Ok(AudioCmd::Output(prefs)) => self.prefs = prefs,
+                Ok(AudioCmd::Output(prefs)) => {
+                    self.prefs = prefs;
+                    // At once, not with the next track: a gapless album never opens another.
+                    if let Some(p) = &self.playback
+                        && tidality_player::wanted_device(&self.prefs, &p.output().device_name).is_some()
+                    {
+                        self.move_output(false);
+                    }
+                }
                 Ok(AudioCmd::Volume(v)) => {
                     self.volume = v;
                     if let Some(p) = &self.playback {
@@ -1821,19 +1997,55 @@ impl Audio {
                 channels: f.channels,
                 bits_per_sample: f.bits_per_sample,
             },
-            output: AudioOutput {
-                device: o.device_name.clone(),
-                device_rate: o.device_rate,
-                exclusive_bits: o.exclusive_bits,
-                exclusive_failed: o.exclusive_failed.clone(),
-            },
+            output: AudioOutput { device: o.device_name.clone(), device_rate: o.device_rate },
             gapless,
             inspection: None,
         }));
         let _ = self.core.send(Msg::NowAt { seq: self.seq, entry: meta.entry });
     }
 
+    /// Reopens the output where the settings say (or on the default), carrying on.
+    /// `lost`: the old stream stopped by itself.
+    fn move_output(&mut self, lost: bool) {
+        let Some(playback) = self.playback.as_mut() else { return };
+        let from = playback.output().device_name.clone();
+        match playback.switch_output(&self.prefs) {
+            Ok(()) => {
+                let o = playback.output();
+                tracing::info!("output moved from {from} to {}", o.device_name);
+                let gone = (lost && o.device_name != from).then_some(from);
+                self.sink.send(Event::Output(OutputChange::Moved {
+                    to: AudioOutput { device: o.device_name.clone(), device_rate: o.device_rate },
+                    gone,
+                }));
+            }
+            Err(e) if lost => {
+                self.sink.send(Event::Failed(Failure::Audio(e.to_string())));
+                self.end();
+            }
+            Err(e) => self.sink.send(Event::Output(OutputChange::Failed {
+                device: self.prefs.device.clone(),
+                reason: e.to_string(),
+            })),
+        }
+    }
+
     fn tick(&mut self) {
+        let Some(playback) = &self.playback else { return };
+        if playback.output_lost() {
+            self.move_output(true);
+            return;
+        }
+        // Playing elsewhere since the chosen device went: back to it when it's there.
+        if self.prefs.device.as_ref().is_some_and(|d| *d != playback.output().device_name)
+            && self.looked_for_device.elapsed() >= LOOK_FOR_DEVICE
+        {
+            self.looked_for_device = Instant::now();
+            if tidality_player::wanted_device(&self.prefs, &playback.output().device_name).is_some() {
+                self.move_output(false);
+                return;
+            }
+        }
         let Some(playback) = &self.playback else { return };
         if let Some(e) = playback.error() {
             self.sink.send(Event::Failed(Failure::Audio(e)));

@@ -19,18 +19,18 @@ mod vault;
 
 pub use catalog::{
     AlbumItem, ArtistItem, CollectionKind, Container, Entry, Favorite, FolderItem, Listing, MixItem, Page, PageLink,
-    PageRef, PlaylistChoice, PlaylistItem, RadioSeed, SearchResults, Section, TrackItem,
+    PageRef, PlaylistChoice, PlaylistDetails, PlaylistItem, RadioSeed, SearchResults, Section, TrackItem,
 };
 pub use discover::Resolved;
 pub use links::Link;
 pub use lyrics_search::{LyricsHit, LyricsOrigin, LyricsSearchFailure};
 pub use credentials::{ClientPair, Credentials};
 pub use engine::{
-    Account, AudioFormat, AudioOutput, Command, Engine, Event, EventSink, Failure, FolderChange, NowPlaying, PlayFailure,
-    QueueRow, QueueView, TrackSource,
+    Account, Applied, AudioFormat, AudioOutput, CantUndo, OutputChange, Command, Engine, Event, EventSink, Failure, FolderChange, NowPlaying,
+    PlayFailure, QueueRow, QueueView, TrackSource,
 };
 pub use tidality_player::queue::Repeat;
-pub use tidality_player::{ExclusiveFailure, Finding, Inspection, OutputPrefs, output_devices};
+pub use tidality_player::{Finding, Inspection, OutputPrefs, output_devices};
 pub use quality::Quality;
 pub use session::{DeviceLogin, LoginKind, PlaybackInfo, Session, TrackSummary};
 pub use settings::{Layout, Settings, UpdateChannel};

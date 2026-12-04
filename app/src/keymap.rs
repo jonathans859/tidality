@@ -61,6 +61,9 @@ pub enum Action {
     Lyrics,
     SearchLyrics,
     CopyLink,
+    Undo,
+    Redo,
+    Edit,
 }
 
 /// Which tab of the dialog, and which keymap.
@@ -77,7 +80,7 @@ impl Scope {
 }
 
 impl Action {
-    pub const ALL: [Action; 39] = [
+    pub const ALL: [Action; 42] = [
         Action::PlayPause,
         Action::Stop,
         Action::Next,
@@ -118,6 +121,9 @@ impl Action {
         Action::Lyrics,
         Action::SearchLyrics,
         Action::CopyLink,
+        Action::Undo,
+        Action::Redo,
+        Action::Edit,
     ];
 
     /// Those that can work from other programs: playback only.
@@ -178,6 +184,9 @@ impl Action {
             Action::Lyrics => "lyrics",
             Action::SearchLyrics => "search_lyrics",
             Action::CopyLink => "copy_link",
+            Action::Undo => "undo",
+            Action::Redo => "redo",
+            Action::Edit => "edit",
         }
     }
 
@@ -228,6 +237,9 @@ impl Action {
             Action::Lyrics => "&Lyrics",
             Action::SearchLyrics => "Search by lyri&cs",
             Action::CopyLink => "Copy lin&k",
+            Action::Undo => "&Undo",
+            Action::Redo => "&Redo",
+            Action::Edit => "Rename or &edit\u{2026}",
         }
     }
 
@@ -271,6 +283,9 @@ impl Action {
             Action::Lyrics => "The words of the selected track, or of the playing one in the player view",
             Action::SearchLyrics => "Go to the search field, set to find tracks from a line of their lyrics",
             Action::CopyLink => "Copy the tidal.com address of the selected track, album, artist, playlist or mix",
+            Action::Undo => "Take back the last change to your collection, a playlist, a folder or the queue",
+            Action::Redo => "Make again the last change Undo took back",
+            Action::Edit => "Rename the selected folder, or edit the selected playlist of yours or the one open: name, description, public or private",
         }
     }
 
@@ -332,6 +347,12 @@ impl Action {
                 Action::Lyrics => "Ctrl+Y",
                 Action::SearchLyrics => "Ctrl+Shift+F",
                 Action::CopyLink => "Ctrl+Shift+C",
+                // In the search field it undoes typing, as it would without this.
+                Action::Undo => "Ctrl+Z",
+                // Ctrl+Y is Lyrics.
+                Action::Redo => "Ctrl+Shift+Z",
+                // As renaming in Explorer.
+                Action::Edit => "F2",
             },
             // Ctrl+Alt+Shift: NVDA and JAWS use Ctrl+Alt+arrows for tables.
             Scope::Global => match self {

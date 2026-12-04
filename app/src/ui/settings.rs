@@ -44,16 +44,6 @@ pub(super) fn show(parent: &Frame, current: &Settings) -> Option<Chosen> {
     device.set_selection(selected as u32);
     sizer.add(&device, 0, SizerFlag::All | SizerFlag::Expand, PAD);
 
-    // Windows only: elsewhere there's no such mode to offer.
-    let exclusive = cfg!(target_os = "windows").then(|| {
-        let c = CheckBox::builder(&panel).with_label(s::SETTINGS_EXCLUSIVE).build();
-        c.set_value(current.exclusive);
-        sizer.add(&c, 0, SizerFlag::All | SizerFlag::Expand, PAD);
-        c
-    });
-    let applies = StaticText::builder(&panel).with_label(s::SETTINGS_OUTPUT_APPLIES).build();
-    sizer.add(&applies, 0, SizerFlag::All, PAD);
-
     let check_box = |label: &str, value: bool| {
         let c = CheckBox::builder(&panel).with_label(label).build();
         c.set_value(value);
@@ -99,7 +89,6 @@ pub(super) fn show(parent: &Frame, current: &Settings) -> Option<Chosen> {
     let chosen = (answer == ID_OK).then(|| Chosen {
         output: OutputPrefs {
             device: device.get_selection().and_then(|i| devices.get(i as usize).cloned()).flatten(),
-            exclusive: exclusive.as_ref().is_some_and(CheckBox::get_value),
         },
         layout: Layout {
             queue_in_main: queue_in_main.get_value(),

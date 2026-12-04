@@ -4,13 +4,18 @@
 //! Lists are read when the user opens them, never ahead of time.
 
 use std::collections::HashSet;
+use std::future::Future;
+use std::time::Duration;
 
 use serde_json::Value;
 use tidlers::TidalError;
 use tidlers::client::models::ResourceType;
+use tidlers::client::models::collection::SharingLevel;
 use tidlers::client::models::playlist::PlaylistMedia;
 
-use crate::catalog::{self, AlbumItem, ArtistItem, CollectionKind, Entry, Favorite, FolderItem, Listing, PlaylistItem};
+use crate::catalog::{
+    self, AlbumItem, ArtistItem, CollectionKind, Entry, Favorite, FolderItem, Listing, PlaylistDetails, PlaylistItem,
+};
 use crate::session::{Session, track_item};
 
 /// Most items one collection list loads. Beyond it the list is cut off, not paged.
@@ -21,6 +26,12 @@ const PAGE: u32 = 100;
 const ARTIST_PAGE: u32 = 50;
 /// The v2 playlist folders' page.
 const FOLDER_PAGE: u32 = 50;
+/// Tracks added to a playlist in one request.
+const ADD_BATCH: usize = 50;
+/// A playlist's etag lags behind its last edit for a moment, so an edit straight after
+/// another can get 412: it's tried this many times more, this long apart.
+const STALE_RETRIES: u32 = 2;
+const STALE_WAIT: Duration = Duration::from_secs(2);
 
 impl Session {
     pub async fn collection(&self, kind: CollectionKind) -> Result<Listing, TidalError> {
@@ -204,26 +215,90 @@ impl Session {
     /// Adds tracks to the end of one of the user's playlists. Returns the playlist's new
     /// length.
     pub async fn add_to_playlist(&self, uuid: &str, track_ids: &[u64]) -> Result<u64, TidalError> {
-        // tidlers puts new items at index 0 (the start) unless told where.
-        let length = self.client.get_playlist(uuid).await?.number_of_tracks;
-        let ids = track_ids.iter().map(u64::to_string).collect();
-        self.client.add_items_to_playlist(uuid, ids, Some(length)).await?;
-        Ok(length + track_ids.len() as u64)
+        retrying(|| async {
+            // tidlers puts new items at index 0 (the start) unless told where.
+            let length = self.client.get_playlist(uuid).await?.number_of_tracks;
+            let ids = track_ids.iter().map(u64::to_string).collect();
+            self.client.add_items_to_playlist(uuid, ids, Some(length)).await?;
+            Ok(length + track_ids.len() as u64)
+        })
+        .await
     }
 
     /// Removes the item at `index` from one of the user's playlists, after checking it is
-    /// still `track_id`: the playlist may have changed since it was listed.
-    pub async fn remove_from_playlist(&self, uuid: &str, index: u64, track_id: u64) -> Result<bool, TidalError> {
-        let at = self.client.get_playlist_items_with_etag(uuid, Some(1), Some(index as u32), None, None).await?;
-        let here = at.items.items.first().map(|i| match &i.item {
-            PlaylistMedia::Track(t) => t.id,
-            PlaylistMedia::Video(v) => v.id,
-        });
-        if here != Some(track_id) {
-            return Ok(false);
-        }
+    /// still the track `track_id`: the playlist may have changed since it was listed.
+    /// Returns the track removed, `None` when it wasn't there.
+    pub async fn remove_from_playlist(&self, uuid: &str, index: u64, track_id: u64) -> Result<Option<catalog::TrackItem>, TidalError> {
+        retrying(|| self.remove_once(uuid, index, track_id)).await
+    }
+
+    async fn remove_once(&self, uuid: &str, index: u64, track_id: u64) -> Result<Option<catalog::TrackItem>, TidalError> {
+        let mut at = self.client.get_playlist_items_with_etag(uuid, Some(1), Some(index as u32), None, None).await?;
+        let here = match at.items.items.pop().map(|i| i.item) {
+            Some(PlaylistMedia::Track(t)) if t.id == track_id => t,
+            _ => return Ok(None),
+        };
         self.client.remove_items_from_playlist_with_etag(uuid, vec![index], None, None, &at.etag).await?;
-        Ok(true)
+        Ok(Some(track_item(here)))
+    }
+
+    /// Puts tracks into one of the user's playlists at `index`, or at its end if it's
+    /// shorter than that now.
+    pub async fn insert_into_playlist(&self, uuid: &str, index: u64, track_ids: &[u64]) -> Result<(), TidalError> {
+        retrying(|| async {
+            let p = self.client.get_playlist(uuid).await?;
+            let length = p.number_of_tracks + p.number_of_videos;
+            let ids = track_ids.iter().map(u64::to_string).collect();
+            self.client.add_items_to_playlist(uuid, ids, Some(index.min(length))).await
+        })
+        .await
+    }
+
+    pub async fn playlist_details(&self, uuid: &str) -> Result<PlaylistDetails, TidalError> {
+        let p = self.client.get_playlist(uuid).await?;
+        Ok(PlaylistDetails { title: p.title, description: p.description, public: p.public_playlist })
+    }
+
+    /// Changes what differs between `from`, as the playlist is, and `to`.
+    pub async fn edit_playlist(&self, uuid: &str, from: &PlaylistDetails, to: &PlaylistDetails) -> Result<(), TidalError> {
+        if from.title != to.title || from.description != to.description {
+            let form = [("title", to.title.clone()), ("description", to.description.clone())];
+            self.client.send_any(reqwest::Method::POST, format!("/playlists/{uuid}"), false, &[], &form, None).await?;
+        }
+        if from.public != to.public {
+            let path = format!("/playlists/{uuid}/{}", if to.public { "set-public" } else { "set-private" });
+            self.client.put_any_v2(path, &[]).await?;
+        }
+        Ok(())
+    }
+
+    /// Makes a playlist of the user's, in `folder` or at the top, and puts these tracks in
+    /// it in this order. The inner result says whether all the tracks went in; the playlist
+    /// counts those that did.
+    pub async fn make_playlist(
+        &self,
+        details: &PlaylistDetails,
+        folder: Option<&str>,
+        track_ids: &[u64],
+    ) -> Result<(PlaylistItem, Result<(), TidalError>), TidalError> {
+        let sharing = if details.public { SharingLevel::Public } else { SharingLevel::Private };
+        let made = self
+            .client
+            .create_playlist(details.title.clone(), details.description.clone(), Some(sharing), folder.map(str::to_owned))
+            .await?;
+        let mut playlist = PlaylistItem { uuid: made.data.uuid, title: made.data.title, track_count: Some(0), owned: true };
+        let mut added = 0u64;
+        let mut result = Ok(());
+        for batch in track_ids.chunks(ADD_BATCH) {
+            let ids: Vec<String> = batch.iter().map(u64::to_string).collect();
+            if let Err(e) = retrying(|| self.client.add_items_to_playlist(playlist.uuid.as_str(), ids.clone(), Some(added))).await {
+                result = Err(e);
+                break;
+            }
+            added += batch.len() as u64;
+        }
+        playlist.track_count = u32::try_from(added).ok();
+        Ok((playlist, result))
     }
 
     /// Makes an empty playlist folder at the top: TIDAL's folders don't nest.
@@ -249,19 +324,20 @@ impl Session {
     }
 
     /// Removes a folder after moving its playlists to the top: removed with the folder,
-    /// they would still exist but drop out of the user's playlists. Returns how many moved.
-    pub async fn delete_folder(&self, id: &str) -> Result<usize, TidalError> {
-        let inside: Vec<String> = self
+    /// they would still exist but drop out of the user's playlists. Returns those moved.
+    pub async fn delete_folder(&self, id: &str) -> Result<Vec<PlaylistItem>, TidalError> {
+        let inside: Vec<PlaylistItem> = self
             .playlist_folder(id)
             .await?
             .into_iter()
-            .filter_map(|e| if let Entry::Playlist(p) = e { Some(p.uuid) } else { None })
+            .filter_map(|e| if let Entry::Playlist(p) = e { Some(p) } else { None })
             .collect();
         if !inside.is_empty() {
-            self.move_to_folder(&inside, None).await?;
+            let uuids: Vec<String> = inside.iter().map(|p| p.uuid.clone()).collect();
+            self.move_to_folder(&uuids, None).await?;
         }
         self.remove_folder(id).await?;
-        Ok(inside.len())
+        Ok(inside)
     }
 
     pub async fn delete_playlist(&self, uuid: &str) -> Result<(), TidalError> {
@@ -273,6 +349,33 @@ impl Session {
         let made = self.client.create_playlist(title, "", None, None).await?;
         Ok(PlaylistItem { uuid: made.data.uuid, title: made.data.title, track_count: Some(0), owned: true })
     }
+}
+
+/// Runs `call` again, [`STALE_RETRIES`] times at most, while TIDAL answers 412 Precondition
+/// Failed: the playlist's etag hadn't caught up with the edit before.
+async fn retrying<T, F, Fut>(mut call: F) -> Result<T, TidalError>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Result<T, TidalError>>,
+{
+    let mut tries = 0;
+    loop {
+        match call().await {
+            Err(e) if tries < STALE_RETRIES && stale_etag(&e) => {
+                tries += 1;
+                tracing::debug!("412 from TIDAL; trying again");
+                tokio::time::sleep(STALE_WAIT).await;
+            }
+            result => return result,
+        }
+    }
+}
+
+fn stale_etag(e: &TidalError) -> bool {
+    matches!(
+        e,
+        TidalError::RequestClient(tidlers::requests::RequestClientError::StatusCode { status, .. }) if status.as_u16() == 412
+    )
 }
 
 /// The playlists of one OpenAPI page: the order comes from `data`, the names from
