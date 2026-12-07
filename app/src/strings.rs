@@ -493,7 +493,34 @@ pub fn favorite_set(on: bool) -> &'static str {
 pub const OWN_PLAYLIST_IN_COLLECTION: &str = "Your own playlists are always in your collection.";
 pub const NOT_COLLECTABLE: &str = "Mixes and pages can't be added to your collection.";
 pub const PLAYLIST_TITLE: &str = "Add to playlist";
-pub const PLAYLIST_CHOOSE: &str = "Choose a playlist:";
+pub const NOTHING_TO_ADD: &str = "Nothing to add: select a track, album or playlist, or play a track.";
+
+/// The playlist list's label in Add to playlist: what's being added. `count`: how many
+/// tracks, 0 when not known.
+pub fn adding(what: &crate::ui::Adding, count: usize) -> String {
+    use crate::ui::Adding;
+    let track = |t: &tidality_core::TrackItem| {
+        let title = match &t.version {
+            Some(v) if !v.is_empty() => format!("{} ({v})", t.title),
+            _ => t.title.clone(),
+        };
+        let artists: Vec<&str> = t.artists.iter().map(|a| a.name.as_str()).collect();
+        let quoted = format!("\u{201c}{title}\u{201d}");
+        if artists.is_empty() { quoted } else { format!("{quoted} by {}", artists.join(", ")) }
+    };
+    let tracks = |n: usize| match n {
+        0 => "the tracks".to_owned(),
+        1 => "1 track".to_owned(),
+        n => format!("{n} tracks"),
+    };
+    match what {
+        Adding::Track(t) => format!("Add {} to:", track(t)),
+        Adding::Playing(t) => format!("Add the track playing, {}, to:", track(t)),
+        Adding::Album(name) => format!("Add {} of the album {name} to:", tracks(count)),
+        Adding::Playlist(name) => format!("Add {} of the playlist {name} to:", tracks(count)),
+        Adding::Mix(name) => format!("Add {} of the mix {name} to:", tracks(count)),
+    }
+}
 pub const PLAYLIST_NEW: &str = "New playlist\u{2026}";
 pub const PLAYLIST_NEW_TITLE: &str = "New playlist";
 pub const PLAYLIST_NEW_NAME: &str = "Name of the new playlist:";
@@ -1070,5 +1097,31 @@ mod tests {
     #[test]
     fn codes_are_spelled() {
         assert_eq!(spell("AB1C"), "A B 1 C");
+    }
+
+    #[test]
+    fn add_to_playlist_names_what_it_adds() {
+        use crate::ui::Adding;
+        let t = tidality_core::TrackItem {
+            id: 1,
+            title: "Weihnachtsmann & Co. KG".into(),
+            version: Some("Luca Version".into()),
+            artists: vec![ArtistItem { id: 2, name: "Luca-Dante Spadafora".into() }],
+            album: None,
+            album_id: None,
+            duration_secs: 180,
+            track_number: None,
+            hires: false,
+            audio_quality: "LOSSLESS".into(),
+            explicit: false,
+            streamable: true,
+        };
+        assert_eq!(
+            adding(&Adding::Playing(t.clone()), 1),
+            "Add the track playing, \u{201c}Weihnachtsmann & Co. KG (Luca Version)\u{201d} by Luca-Dante Spadafora, to:"
+        );
+        assert!(adding(&Adding::Track(t), 1).starts_with("Add \u{201c}Weihnachtsmann"));
+        assert_eq!(adding(&Adding::Album("Final Fantasy".into()), 5), "Add 5 tracks of the album Final Fantasy to:");
+        assert_eq!(adding(&Adding::Mix("My Mix".into()), 0), "Add the tracks of the mix My Mix to:");
     }
 }

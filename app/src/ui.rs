@@ -9,6 +9,7 @@
 mod add_to_playlist;
 mod edit_playlist;
 mod items;
+pub(crate) use items::Adding;
 mod settings;
 
 use std::cell::{Cell, RefCell};
@@ -326,7 +327,7 @@ struct State {
     /// The artists offered by the last "Go to artist" menu.
     menu_artists: Vec<ArtistItem>,
     /// Waiting for the user's playlists, to ask which one these go into.
-    pending_playlist_add: Option<TrackSource>,
+    pending_playlist_add: Option<items::PlaylistAdd>,
     /// The user's playlist folders, as the playlists were last listed.
     folders: Vec<FolderItem>,
     /// The folder being opened, for the screen that shows it.

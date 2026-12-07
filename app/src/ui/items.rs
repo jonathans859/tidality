@@ -105,6 +105,58 @@ fn run(ui: &Ui, state: &Rc<RefCell<State>>, job: Later) {
     }
 }
 
+/// What Add to playlist adds, and how the dialog names it.
+#[derive(Clone, Debug)]
+pub(super) struct PlaylistAdd {
+    source: TrackSource,
+    what: Adding,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) enum Adding {
+    Track(TrackItem),
+    /// The track playing: no track was selected.
+    Playing(TrackItem),
+    Album(String),
+    Playlist(String),
+    Mix(String),
+}
+
+impl Adding {
+    fn one_track(&self) -> bool {
+        matches!(self, Adding::Track(_) | Adding::Playing(_))
+    }
+}
+
+/// What Add to playlist works on: the selected track, album, playlist or mix, and
+/// otherwise the track playing. Never an artist: its top tracks are a page, not a choice,
+/// and an artist's page "stands for" its artist when no row is selected, so the shortcut
+/// pressed there while a track played added the artist's top tracks.
+fn playlist_add(ui: &Ui, st: &State) -> Option<PlaylistAdd> {
+    let selected = if ui.queue.has_focus() {
+        queued_item(ui, st)
+    } else if st.player {
+        None
+    } else {
+        listed_item(ui, st)
+    };
+    let container = |c: Container, what: Adding| Some(PlaylistAdd { source: TrackSource::Container(c), what });
+    match selected {
+        Some(Item::Album(a)) => container(Container::Album(a.clone()), Adding::Album(a.title)),
+        Some(Item::Playlist(p)) => container(Container::Playlist(p.clone()), Adding::Playlist(p.title)),
+        Some(Item::Mix(m)) => container(Container::Mix(m.clone()), Adding::Mix(m.title)),
+        Some(item) if item.track().is_some() => {
+            let track = item.track()?.clone();
+            Some(PlaylistAdd { source: TrackSource::Tracks(vec![track.clone()]), what: Adding::Track(track) })
+        }
+        _ => {
+            let entry = st.queue.current?;
+            let track = st.queue.rows.iter().find(|r| r.id == entry)?.track.clone();
+            Some(PlaylistAdd { source: TrackSource::Tracks(vec![track.clone()]), what: Adding::Playing(track) })
+        }
+    }
+}
+
 /// What a row stands for.
 #[derive(Clone, Debug)]
 pub(super) enum Item {
@@ -358,7 +410,7 @@ pub(super) fn show_menu(ui: &Ui, state: &Rc<RefCell<State>>, on_queue: bool) {
             Action::AddToCollection
         }));
     }
-    if item.source().is_some() {
+    if item.source().is_some() && !matches!(item, Item::Artist(_)) {
         second.push(MenuEntry::Action(Action::AddToPlaylist));
     }
     if !on_queue && own_playlist_shown(&st).is_some() && item.track().is_some() {
@@ -722,18 +774,14 @@ pub(super) fn act(ui: &Ui, state: &Rc<RefCell<State>>, action: Action) -> bool {
         }
         Action::AddToPlaylist => {
             let mut st = state.borrow_mut();
-            let Some(item) = focused_item(ui, &st) else {
+            let Some(add) = playlist_add(ui, &st) else {
                 drop(st);
-                return nothing_selected(ui);
-            };
-            let Some(source) = item.source() else {
-                drop(st);
-                say(ui, s::CANT_QUEUE_PAGE, Some(Priority::High));
+                say(ui, s::NOTHING_TO_ADD, Some(Priority::High));
                 return true;
             };
             // The list is asked for each time, so a playlist made elsewhere is in it.
-            st.send(Command::ListOwnPlaylists { check: Some(source.clone()) });
-            st.pending_playlist_add = Some(source);
+            st.send(Command::ListOwnPlaylists { check: Some(add.source.clone()) });
+            st.pending_playlist_add = Some(add);
             drop(st);
             say(ui, s::PLAYLIST_LOADING, None);
         }
@@ -834,11 +882,14 @@ pub(super) fn own_playlists(ui: &Ui, state: &Rc<RefCell<State>>, choices: Vec<Pl
 }
 
 fn choose_playlist(ui: &Ui, state: &Rc<RefCell<State>>, choices: Vec<PlaylistChoice>, tracks: Vec<TrackItem>) {
-    let Some(source) = state.borrow_mut().pending_playlist_add.take() else { return };
+    let Some(PlaylistAdd { source, what }) = state.borrow_mut().pending_playlist_add.take() else { return };
     // The tracks came resolved with the playlists: they needn't be fetched again.
     let to_add = if tracks.is_empty() { source } else { TrackSource::Tracks(tracks.clone()) };
     let sender = state.clone();
-    let (chosen, choices) = add_to_playlist::show(&ui.frame, choices, &tracks, move |c| {
+    let label = s::adding(&what, tracks.len());
+    // Enter on one track adds it to the playlist changed last; many start on "New playlist…".
+    let start_on_new = !what.one_track();
+    let (chosen, choices) = add_to_playlist::show(&ui.frame, choices, &tracks, &label, start_on_new, move |c| {
         sender.borrow().send(Command::RemoveTracksFromPlaylist { playlist: c.playlist.clone(), found: c.found.clone() });
     });
     match chosen {

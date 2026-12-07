@@ -19,13 +19,16 @@ pub(super) enum Chosen {
     Playlist(usize),
 }
 
-/// Shows the choices, `tracks` being what's to be added. `remove` takes the tracks out of a
-/// playlist, which the dialog then shows without them. Returns the choice, and the
-/// choices as they are once the dialog closes.
+/// Shows the choices, `tracks` being what's to be added and `what` the list's label naming
+/// it. `start_on_new` starts on "New playlist…" rather than the first playlist. `remove`
+/// takes the tracks out of a playlist, which the dialog then shows without them. Returns
+/// the choice, and the choices as they are once the dialog closes.
 pub(super) fn show(
     parent: &Frame,
     choices: Vec<PlaylistChoice>,
     tracks: &[TrackItem],
+    what: &str,
+    start_on_new: bool,
     remove: impl Fn(&PlaylistChoice) + 'static,
 ) -> (Option<Chosen>, Vec<PlaylistChoice>) {
     let tracks_count = tracks.len();
@@ -36,7 +39,8 @@ pub(super) fn show(
     let dialog = Dialog::builder(parent, s::PLAYLIST_TITLE).build();
     let panel = Panel::builder(&dialog).with_style(PanelStyle::TabTraversal).build();
     let sizer = BoxSizer::builder(Orientation::Vertical).build();
-    let label = StaticText::builder(&panel).with_label(s::PLAYLIST_CHOOSE).build();
+    // A lone & would be a mnemonic and vanish ("Weihnachtsmann & Co. KG").
+    let label = StaticText::builder(&panel).with_label(&what.replace('&', "&&")).build();
     sizer.add(&label, 0, SizerFlag::Left | SizerFlag::Right | SizerFlag::Top, PAD);
     let rows: Vec<String> = std::iter::once(s::PLAYLIST_NEW.to_owned())
         .chain(choices.borrow().iter().map(|c| s::playlist_choice(c, tracks_count)))
@@ -76,8 +80,9 @@ pub(super) fn show(
         let found_at = found_at.clone();
         move || remove_button.enable(found_at(list.get_selection()).is_some())
     };
-    // Start on the first playlist rather than "New playlist…" when there is one.
-    list.set_selection(u32::from(!choices.borrow().is_empty()), true);
+    // One track starts on the first playlist, the one changed last, rather than "New
+    // playlist…"; many tracks start on "New playlist…", so Enter can't drop them into it.
+    list.set_selection(u32::from(!start_on_new && !choices.borrow().is_empty()), true);
     update_button();
     {
         let update_button = update_button.clone();

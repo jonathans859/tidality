@@ -272,7 +272,9 @@ impl Action {
             Action::GoToSearch => "Go to the search field",
             Action::AddToCollection => "Add the selected item to your TIDAL collection",
             Action::RemoveFromCollection => "Take the selected item out of your TIDAL collection",
-            Action::AddToPlaylist => "Add the selected track, album or playlist to one of your playlists",
+            Action::AddToPlaylist => {
+                "Add the selected track, album or playlist to one of your playlists; with none selected, the track playing"
+            }
             Action::GoToAlbum => "Open the album the selected track is on",
             Action::GoToArtist => "Open the page of the selected item's artist",
             Action::GoToHome => "TIDAL's home page for you: mixes, recommendations, recently played",
