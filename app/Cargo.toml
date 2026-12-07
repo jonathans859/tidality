@@ -10,6 +10,11 @@ tidality-core.workspace = true
 # No default features: no image formats, printing or regex needed, and no wx assert
 # dialogs in front of a screen reader user.
 wxdragon = { version = "0.9.25", default-features = false }
+# Speech through the screen reader itself (NVDA, JAWS, Narrator, VoiceOver), heard whichever
+# window is in front; a system-wide shortcut answers from another program. Linked into the exe.
+prismer = { version = "0.1.7", features = ["static"] }
+# Announcements through the window's status line when no screen reader is running, and the
+# Priority each one is said with.
 live-region = "0.3.3"
 logkeeper = "0.1"
 homeport.workspace = true

@@ -5,6 +5,7 @@
 
 mod keymap;
 mod media;
+mod speech;
 mod strings;
 mod ui;
 mod updates;

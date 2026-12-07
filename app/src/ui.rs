@@ -497,6 +497,8 @@ fn build(
     say(&ui, s::READY, None);
     frame.centre();
     frame.show(true);
+    // After the window is up: Narrator's backend speaks from a window of ours.
+    crate::speech::init();
     if ship_shape::relaunched_after_update() {
         // Windows doesn't let a relaunched app come to the front by itself.
         ship_shape::ui::bring_to_front_after_update(&frame);
@@ -1007,9 +1009,14 @@ fn say(ui: &Ui, text: &str, priority: Option<Priority>) {
     tracing::info!("status: {text}");
 }
 
-/// Has the screen reader speak `text`, through `label`, a control of the window in front.
+/// Has the screen reader speak `text`, whichever window is in front: a system-wide shortcut
+/// answers while another program has the focus. `High` cuts off what it was saying, `Medium`
+/// and `Low` queue. With no screen reader running, `label` (a control of the window) raises
+/// it as a UIA notification instead.
 fn announce(label: StaticText, text: &str, p: Priority) {
-    live_region::announce_with_priority(label, text, p);
+    if !crate::speech::output(text, p == Priority::High) {
+        live_region::announce_with_priority(label, text, p);
+    }
 }
 
 fn message(parent: &dyn WxWidget, text: &str) {

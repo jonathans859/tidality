@@ -25,6 +25,8 @@ Status: **Phase 7 (folders, lyrics, biographies), plus lyrics search**. The app 
 
 `vendor/tidlers` is tidlers 0.6.0 with one change: its reqwest dependency has `default-features = false`, so TLS goes through `ring` and not the bigger aws-lc-rs. It's wired in through `[patch.crates-io]` and goes away once upstream offers that choice.
 
+`vendor/wx-utils` is wx-utils 0.5.3 (MIT, Copyright (c) 2026 Quin Gillespie; its license is beside it) with one change: the key field of the Set Shortcut dialog takes the arrow keys, with or without modifiers, where upstream let them through so that no shortcut on an arrow could be set. Tab, Shift+Tab and Escape alone still leave the field. It goes away once upstream has it.
+
 `tidality-player` doesn't depend on the API crate. It takes a manifest's MIME type and text. The app never touches tokio: it sends the core's `Engine` plain `Command`s and gets plain `Event`s back, so the core can later be wrapped for other front ends.
 
 ## Building
@@ -36,7 +38,7 @@ The first build compiles wxWidgets from source, which takes several minutes; lat
 ### Windows
 
 1. Install Rust with [rustup](https://rustup.rs) and the MSVC toolchain.
-2. Install the Visual Studio Build Tools with the "Desktop development with C++" workload. wxWidgets and `ring` (TLS) are compiled with it.
+2. Install the Visual Studio Build Tools with the "Desktop development with C++" workload and the component "C++ ATL for latest build tools" (`Microsoft.VisualStudio.Component.VC.ATL`). wxWidgets, `ring` (TLS) and prism (speech) are compiled with it; prism's JAWS and SAPI parts need ATL.
 3. Install [CMake](https://cmake.org) 3.24 or newer and put it on `PATH`.
 4. wxDragon's bindings need `libclang.dll`. Install LLVM, or extract `libclang.dll` from the `libclang` Python wheel, and set the user environment variable `LIBCLANG_PATH` to its folder.
 5. `cargo build --release`
@@ -124,6 +126,8 @@ In the search field, the keys it edits with (Ctrl+Left, Shift+Right, Home…) st
 
 - *In Tidality*: menu shortcuts, which work while a Tidality window is in front. Every command is in the menus with its shortcut beside it.
 - *Everywhere*: system-wide shortcuts for playback, which work from any program. They need Ctrl, Alt or Win. The defaults are Ctrl+Alt+Shift+Space (pause or resume), Ctrl+Alt+Shift+Right and Left (next, previous) and Ctrl+Alt+Shift+Up and Down (volume); stop and seeking have none until you set them. A shortcut another program already holds is reported at start. Windows only for now.
+
+**Speech.** Tidality speaks through the screen reader itself (NVDA, JAWS, Narrator, VoiceOver and others, through [prism](https://github.com/ethindp/prism)), so a system-wide shortcut is answered while another program is in front, and braille displays get the same text. It never uses a voice of its own: with no screen reader running, nothing is spoken.
 
 Changes are saved to `shortcuts.json` beside the settings, as differences from the defaults. Media keys (play/pause, next, previous, stop) work too, and Windows' media flyout shows the track.
 
@@ -229,7 +233,6 @@ Nothing here is scheduled; each would be a phase of its own, picked when it's wa
 - **Sort and filter** the lists.
 - **Credits:** who wrote, produced and played on a track.
 - **Playback reporting:** find out whether Tidality can tell TIDAL what you play, so it counts in your history and recommendations.
-- **Speaking from the background:** announcements for NVDA while Tidality isn't the window in front (prism bindings, perhaps).
 - **The first release, v0.1.0:** waits for a Developer ID certificate, so the macOS build can be notarized.
 - **iOS:** a SwiftUI app with VoiceOver over the same Rust core, through UniFFI. It would be installed on your own devices or through TestFlight, as App Review is unlikely to accept an unofficial TIDAL client.
 

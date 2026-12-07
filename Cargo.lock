@@ -1878,6 +1878,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "prism-sys"
+version = "0.1.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "eb2be0a97d8e6d8992fadbccd02a010359b9dabb8db9507b720944ac8d6e88ee"
+dependencies = [
+ "cmake",
+ "pkg-config",
+]
+
+[[package]]
+name = "prismer"
+version = "0.1.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e3c80e3e73a26f96361003b0be10847b2814070e7d43d38c3151115bd9fcbb92"
+dependencies = [
+ "prism-sys",
+]
+
+[[package]]
 name = "proc-macro-crate"
 version = "3.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2819,6 +2838,7 @@ dependencies = [
  "live-region",
  "logkeeper",
  "minisign-verify",
+ "prismer",
  "quiet-list",
  "serde",
  "serde_json",
@@ -3668,8 +3688,6 @@ checksum = "3ad82d2a33cdc9674dc7465672f271e096168fcdbe0f799d9e6db8c5892679dc"
 [[package]]
 name = "wx-utils"
 version = "0.5.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9386515afbcc9d4d5373e6348b027318652a356bceceb37239a1930664f4a049"
 dependencies = [
  "key-chord",
  "live-region",

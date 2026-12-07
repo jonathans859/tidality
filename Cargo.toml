@@ -1,7 +1,7 @@
 [workspace]
 resolver = "3"
 members = ["core", "player", "app", "spike", "xtask"]
-exclude = ["vendor/tidlers"]
+exclude = ["vendor/tidlers", "vendor/wx-utils"]
 
 [workspace.package]
 version = "0.1.0"
@@ -44,3 +44,8 @@ panic = "abort"
 # failed to load. Remove once upstream has both.
 [patch.crates-io]
 tidlers = { path = "vendor/tidlers" }
+# wx-utils 0.5.3 with a Set Shortcut field that takes the arrow keys (and numpad Page Up,
+# End and Begin), with or without modifiers: upstream lets them all through, so no shortcut
+# on an arrow can be set. Tab, Shift+Tab and Escape alone still leave the field. Remove once
+# upstream has it.
+wx-utils = { path = "vendor/wx-utils" }
