@@ -264,6 +264,9 @@ impl Session {
             audio_quality: Some(quality.to_tidlers()),
             playback_mode: None,
             asset_presentation: Some(AssetPresentation::Full),
+            // The player has no E-AC-3 decoder, and the device-code login otherwise gets a
+            // Dolby Atmos track's Atmos mix at every quality.
+            immersive_audio: Some(false),
         };
         let r = self
             .client

@@ -5,6 +5,10 @@ pub struct TrackPlaybackInfoConfig {
     pub audio_quality: Option<AudioQuality>,
     pub playback_mode: Option<PlaybackMode>,
     pub asset_presentation: Option<AssetPresentation>,
+    /// Sent as `immersiveaudio`. `Some(false)` asks for the stereo version of a track that also
+    /// has a Dolby Atmos one: without it, some clients (the device-code login's) get the Atmos
+    /// mix as E-AC-3 whatever quality they ask for. (Tidality's addition.)
+    pub immersive_audio: Option<bool>,
 }
 
 pub struct UserUploadsIncludeOptions {

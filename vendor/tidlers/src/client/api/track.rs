@@ -291,7 +291,7 @@ impl TidalClient {
             .unwrap_or(self.session.playback_mode.clone());
         let asset_presentation = config.asset_presentation.unwrap_or(AssetPresentation::Full);
 
-        let body: String = self
+        let mut request = self
             .request(
                 reqwest::Method::GET,
                 format!("/tracks/{}/playbackinfopostpaywall", track_id),
@@ -299,9 +299,11 @@ impl TidalClient {
             .with_country_code()
             .with_param("audioquality", audio_quality.to_string())
             .with_param("playbackmode", playback_mode.to_string())
-            .with_param("assetpresentation", asset_presentation.to_string())
-            .send_raw()
-            .await?;
+            .with_param("assetpresentation", asset_presentation.to_string());
+        if let Some(immersive) = config.immersive_audio {
+            request = request.with_param("immersiveaudio", immersive.to_string());
+        }
+        let body: String = request.send_raw().await?;
 
         let parsed = serde_json::from_str::<serde_json::Value>(&body)?;
 
