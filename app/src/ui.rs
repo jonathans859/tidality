@@ -625,6 +625,11 @@ fn relabel_menus(ui: &Ui, st: &State) {
     for a in Action::ALL {
         let base = if a == Action::Repeat { s::repeat_menu_label(st.queue.repeat) } else { a.menu_label() };
         wx_utils::set_menu_item_label(&bar, action_id(a), base, &st.keymap.menu_shortcut(a));
+        if a.follows_playing()
+            && let Some((_, menu)) = bar.find_item_and_menu(action_id(a))
+        {
+            menu.set_help_string(action_id(a), a.help_for(st.settings.shortcuts_follow_playing));
+        }
     }
     bar.check_item(action_id(Action::Shuffle), st.queue.shuffle);
 }
@@ -1099,6 +1104,11 @@ fn edit_settings(ui: &Ui, state: &Rc<RefCell<State>>) {
         // "Search by" comes and goes with the setting.
         let focus: Option<&dyn WxWidget> = (ui.search_by.has_focus() && !chosen.lyrics_search).then_some(&ui.search);
         apply_view_focusing(ui, &st, focus);
+    }
+    if chosen.shortcuts_follow_playing != st.settings.shortcuts_follow_playing {
+        st.settings.shortcuts_follow_playing = chosen.shortcuts_follow_playing;
+        st.send(Command::SetShortcutsFollowPlaying(chosen.shortcuts_follow_playing));
+        relabel_menus(ui, &st);
     }
     if chosen.layout != st.settings.layout {
         st.settings.layout = chosen.layout;

@@ -834,6 +834,7 @@ pub fn entry_row(e: &Entry, mixed: bool) -> String {
 pub const NO_ALBUM: &str = "TIDAL doesn't say which album this is on.";
 pub const NO_ARTIST: &str = "TIDAL doesn't say who this is by.";
 pub const SELECT_A_RESULT: &str = "Select a result first.";
+pub const NOTHING_PLAYING_FOR_SHORTCUT: &str = "Nothing is playing. The context menu works on the selected item.";
 pub const END_OF_QUEUE: &str = "End of the queue.";
 pub const START_OF_QUEUE: &str = "Start of the queue.";
 pub const QUEUE_CLEARED: &str = "Queue cleared.";
@@ -872,6 +873,8 @@ pub const SETTINGS_QUEUE_IN_PLAYER: &str = "Show the queue in the &player view";
 pub const SETTINGS_CHECK_UPDATES: &str = "Check for &updates at startup";
 pub const SETTINGS_LYRICS: &str = "Offer searching by &lyrics";
 pub const SETTINGS_LYRICS_ONLINE: &str = "Look lyrics up o&nline at Genius (what you type in a lyrics search is sent there)";
+pub const SETTINGS_FOLLOW_PLAYING: &str =
+    "&Shortcuts such as Add to playlist, Lyrics and Copy link work on the track playing (the context menu works on the selection)";
 pub const SETTINGS_CHANNEL: &str = "Update &channel:";
 pub const OK: &str = "OK";
 pub const CANCEL: &str = "Cancel";

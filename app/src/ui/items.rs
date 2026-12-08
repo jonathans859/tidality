@@ -31,6 +31,17 @@ const ID_CTX_DELETE_PLAYLIST: i32 = ID_HIGHEST + 18;
 /// One id per artist from here, for "Go to artist" with several.
 pub(super) const ID_CTX_ARTIST: i32 = ID_HIGHEST + 50;
 const MAX_ARTISTS: usize = 30;
+/// One id per action from here, in `Action::ALL` order: a context menu's item for an action
+/// whose shortcut takes the track playing. It takes the selection, and shows no shortcut.
+const ID_CTX_ACTION: i32 = ID_HIGHEST + 200;
+
+/// Where an item command came from.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Via {
+    /// A shortcut or the menu bar.
+    Shortcut,
+    ContextMenu,
+}
 
 /// Popups and dialogs that wait for the handler that asked for them to return.
 ///
@@ -128,12 +139,15 @@ impl Adding {
     }
 }
 
-/// What Add to playlist works on: the selected track, album, playlist or mix, and
-/// otherwise the track playing. Never an artist: its top tracks are a page, not a choice,
-/// and an artist's page "stands for" its artist when no row is selected, so the shortcut
-/// pressed there while a track played added the artist's top tracks.
-fn playlist_add(ui: &Ui, st: &State) -> Option<PlaylistAdd> {
-    let selected = if ui.queue.has_focus() {
+/// What Add to playlist works on: the track playing when `playing`, otherwise the selected
+/// track, album, playlist or mix, and with none, the track playing. Never an artist: its top
+/// tracks are a page, not a choice, and an artist's page "stands for" its artist when no row
+/// is selected, so the shortcut pressed there while a track played added the artist's top
+/// tracks.
+fn playlist_add(ui: &Ui, st: &State, playing: bool) -> Option<PlaylistAdd> {
+    let selected = if playing {
+        None
+    } else if ui.queue.has_focus() {
         queued_item(ui, st)
     } else if st.player {
         None
@@ -150,8 +164,7 @@ fn playlist_add(ui: &Ui, st: &State) -> Option<PlaylistAdd> {
             Some(PlaylistAdd { source: TrackSource::Tracks(vec![track.clone()]), what: Adding::Track(track) })
         }
         _ => {
-            let entry = st.queue.current?;
-            let track = st.queue.rows.iter().find(|r| r.id == entry)?.track.clone();
+            let track = playing_item(st)?.track()?.clone();
             Some(PlaylistAdd { source: TrackSource::Tracks(vec![track.clone()]), what: Adding::Playing(track) })
         }
     }
@@ -329,9 +342,7 @@ pub(super) fn focused_item(ui: &Ui, st: &State) -> Option<Item> {
     }
     // The player view's other controls stand for the track playing.
     if st.player {
-        let entry = st.queue.current?;
-        let row = st.queue.rows.iter().find(|r| r.id == entry)?;
-        return Some(Item::Queued { entry, track: row.track.clone() });
+        return playing_item(st);
     }
     // An artist's page lists sections, not items: the page stands for its artist, so
     // following, radio and the link work there.
@@ -339,6 +350,38 @@ pub(super) fn focused_item(ui: &Ui, st: &State) -> Option<Item> {
         Screen::Page { page } => page.artist.clone().map(Item::Artist),
         _ => None,
     })
+}
+
+/// The queue entry playing, standing for its track.
+fn playing_item(st: &State) -> Option<Item> {
+    let entry = st.queue.current?;
+    let row = st.queue.rows.iter().find(|r| r.id == entry)?;
+    Some(Item::Queued { entry, track: row.track.clone() })
+}
+
+/// Whether `action`, come by `via`, works on the track playing rather than the selection.
+fn takes_playing(st: &State, action: Action, via: Via) -> bool {
+    via == Via::Shortcut && action.follows_playing() && st.settings.shortcuts_follow_playing
+}
+
+/// What an item command works on, or what to say when there's nothing.
+fn command_item(ui: &Ui, st: &State, action: Action, via: Via) -> Result<Item, &'static str> {
+    if takes_playing(st, action, via) {
+        playing_item(st).ok_or(s::NOTHING_PLAYING_FOR_SHORTCUT)
+    } else {
+        focused_item(ui, st).ok_or(s::SELECT_A_RESULT)
+    }
+}
+
+/// A context menu's item for `action`. One whose shortcut takes the track playing gets an id
+/// of its own, so it takes the selection, and no shortcut, which would do something else.
+fn append_action(menu: &Menu, st: &State, action: Action) {
+    if takes_playing(st, action, Via::Shortcut) {
+        let id = ID_CTX_ACTION + Action::ALL.iter().position(|a| *a == action).unwrap_or(0) as i32;
+        menu.append(id, action.menu_label(), action.help(), ItemKind::Normal);
+    } else {
+        menu.append(action_id(action), &action_label(&st.keymap, action, st.queue.repeat), action.help(), ItemKind::Normal);
+    }
 }
 
 /// The playlist the results list shows, if it's one of the user's.
@@ -376,7 +419,10 @@ pub(super) fn show_menu(ui: &Ui, state: &Rc<RefCell<State>>, on_queue: bool) {
                 Action::AddToCollection
             };
             menu.append_separator();
-            menu.append(action_id(a), &action_label(&st.keymap, a, st.queue.repeat), a.help(), ItemKind::Normal);
+            append_action(&menu, &st, a);
+            // The page stands for its artist here, as the shortcuts no longer may.
+            append_action(&menu, &st, Action::Radio);
+            append_action(&menu, &st, Action::CopyLink);
         }
         drop(st);
         ui.results.popup_menu(&mut menu, None);
@@ -473,9 +519,7 @@ pub(super) fn show_menu(ui: &Ui, state: &Rc<RefCell<State>>, on_queue: bool) {
         separate = true;
         for entry in group {
             match entry {
-                MenuEntry::Action(a) => {
-                    menu.append(action_id(a), &action_label(&st.keymap, a, st.queue.repeat), a.help(), ItemKind::Normal);
-                }
+                MenuEntry::Action(a) => append_action(&menu, &st, a),
                 MenuEntry::Plain(id, label) => {
                     menu.append(id, &label, "", ItemKind::Normal);
                 }
@@ -550,6 +594,9 @@ pub(super) fn menu_command(ui: &Ui, state: &Rc<RefCell<State>>, id: i32) -> bool
             if let Some(Item::Playlist(p)) = item {
                 later(ui, state, Later::MoveToFolder(p));
             }
+        }
+        _ if (ID_CTX_ACTION..ID_CTX_ACTION + Action::ALL.len() as i32).contains(&id) => {
+            act_via(ui, state, Action::ALL[(id - ID_CTX_ACTION) as usize], Via::ContextMenu);
         }
         _ if (ID_CTX_ARTIST..ID_CTX_ARTIST + MAX_ARTISTS as i32).contains(&id) => {
             let artist = state.borrow().menu_artists.get((id - ID_CTX_ARTIST) as usize).cloned();
@@ -673,8 +720,13 @@ fn shown_folder(st: &State) -> Option<&FolderItem> {
     }
 }
 
-/// The collection and playlist commands of the keymap. Returns whether `action` was one.
+/// The collection, playlist and item commands of the keymap, from a shortcut or the menu
+/// bar. Returns whether `action` was one.
 pub(super) fn act(ui: &Ui, state: &Rc<RefCell<State>>, action: Action) -> bool {
+    act_via(ui, state, action, Via::Shortcut)
+}
+
+fn act_via(ui: &Ui, state: &Rc<RefCell<State>>, action: Action, via: Via) -> bool {
     match action {
         Action::GoToCollection => go_to_collection(ui, state, false),
         Action::GoToHome => open_page(ui, state, PageRef::Home, s::OPENING_HOME, true),
@@ -685,9 +737,12 @@ pub(super) fn act(ui: &Ui, state: &Rc<RefCell<State>>, action: Action) -> bool {
         }
         Action::Radio => {
             let mut st = state.borrow_mut();
-            let Some(item) = focused_item(ui, &st) else {
-                drop(st);
-                return nothing_selected(ui);
+            let item = match command_item(ui, &st, action, via) {
+                Ok(item) => item,
+                Err(said) => {
+                    drop(st);
+                    return nothing(ui, said);
+                }
             };
             let Some(seed) = item.radio_seed() else {
                 drop(st);
@@ -707,17 +762,26 @@ pub(super) fn act(ui: &Ui, state: &Rc<RefCell<State>>, action: Action) -> bool {
         }
         Action::Lyrics => {
             let st = state.borrow();
-            match focused_item(ui, &st).as_ref().and_then(Item::track) {
-                Some(track) => st.send(Command::Lyrics(track.clone())),
-                None => {
-                    drop(st);
-                    say(ui, s::LYRICS_NEED_A_TRACK, Some(Priority::High));
-                }
-            }
+            let said = match command_item(ui, &st, action, via) {
+                Ok(item) => match item.track() {
+                    Some(track) => {
+                        st.send(Command::Lyrics(track.clone()));
+                        return true;
+                    }
+                    None => s::LYRICS_NEED_A_TRACK,
+                },
+                Err(said) if takes_playing(&st, action, via) => said,
+                Err(_) => s::LYRICS_NEED_A_TRACK,
+            };
+            drop(st);
+            nothing(ui, said);
         }
         Action::CopyLink => {
-            let item = focused_item(ui, &state.borrow());
-            let Some(item) = item else { return nothing_selected(ui) };
+            let item = command_item(ui, &state.borrow(), action, via);
+            let item = match item {
+                Ok(item) => item,
+                Err(said) => return nothing(ui, said),
+            };
             let said = match item.link() {
                 Some(link) if super::copy_text(&link.url()) => s::LINK_COPIED,
                 Some(_) => s::LINK_COPY_FAILED,
@@ -757,9 +821,12 @@ pub(super) fn act(ui: &Ui, state: &Rc<RefCell<State>>, action: Action) -> bool {
         }
         Action::AddToCollection | Action::RemoveFromCollection => {
             let st = state.borrow();
-            let Some(item) = focused_item(ui, &st) else {
-                drop(st);
-                return nothing_selected(ui);
+            let item = match command_item(ui, &st, action, via) {
+                Ok(item) => item,
+                Err(said) => {
+                    drop(st);
+                    return nothing(ui, said);
+                }
             };
             match item.favorite() {
                 Some(fav) => {
@@ -774,10 +841,10 @@ pub(super) fn act(ui: &Ui, state: &Rc<RefCell<State>>, action: Action) -> bool {
         }
         Action::AddToPlaylist => {
             let mut st = state.borrow_mut();
-            let Some(add) = playlist_add(ui, &st) else {
+            let playing = takes_playing(&st, action, via);
+            let Some(add) = playlist_add(ui, &st, playing) else {
                 drop(st);
-                say(ui, s::NOTHING_TO_ADD, Some(Priority::High));
-                return true;
+                return nothing(ui, if playing { s::NOTHING_PLAYING_FOR_SHORTCUT } else { s::NOTHING_TO_ADD });
             };
             // The list is asked for each time, so a playlist made elsewhere is in it.
             st.send(Command::ListOwnPlaylists { check: Some(add.source.clone()) });
@@ -786,22 +853,25 @@ pub(super) fn act(ui: &Ui, state: &Rc<RefCell<State>>, action: Action) -> bool {
             say(ui, s::PLAYLIST_LOADING, None);
         }
         Action::GoToAlbum => {
-            let item = focused_item(ui, &state.borrow());
+            let item = command_item(ui, &state.borrow(), action, via);
             match item {
-                Some(item) => match item.album() {
+                Ok(item) => match item.album() {
                     Some(album) => open_container(ui, state, Container::Album(album)),
                     None => say(ui, s::NO_ALBUM, Some(Priority::High)),
                 },
-                None => {
-                    nothing_selected(ui);
+                Err(said) => {
+                    nothing(ui, said);
                 }
             }
         }
         Action::GoToArtist => {
             let mut st = state.borrow_mut();
-            let Some(item) = focused_item(ui, &st) else {
-                drop(st);
-                return nothing_selected(ui);
+            let item = match command_item(ui, &st, action, via) {
+                Ok(item) => item,
+                Err(said) => {
+                    drop(st);
+                    return nothing(ui, said);
+                }
             };
             let artists = item.artists();
             match artists.len() {
@@ -826,8 +896,9 @@ pub(super) fn act(ui: &Ui, state: &Rc<RefCell<State>>, action: Action) -> bool {
     true
 }
 
-fn nothing_selected(ui: &Ui) -> bool {
-    say(ui, s::SELECT_A_RESULT, Some(Priority::High));
+/// Says there's nothing for a command to work on. True, as the command was handled.
+fn nothing(ui: &Ui, said: &str) -> bool {
+    say(ui, said, Some(Priority::High));
     true
 }
 

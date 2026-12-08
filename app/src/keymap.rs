@@ -243,6 +243,41 @@ impl Action {
         }
     }
 
+    /// Those that act on one item, and whose shortcut takes the track playing while
+    /// `shortcuts_follow_playing` is on. Their context menu items take the selection.
+    pub fn follows_playing(self) -> bool {
+        matches!(
+            self,
+            Action::AddToCollection
+                | Action::RemoveFromCollection
+                | Action::AddToPlaylist
+                | Action::GoToAlbum
+                | Action::GoToArtist
+                | Action::Radio
+                | Action::Lyrics
+                | Action::CopyLink
+        )
+    }
+
+    /// The help text, for the track playing (`playing`) or the selection.
+    pub fn help_for(self, playing: bool) -> &'static str {
+        if !(playing && self.follows_playing()) {
+            return self.help();
+        }
+        match self {
+            Action::AddToCollection => "Add the track playing to your TIDAL collection",
+            Action::RemoveFromCollection => "Take the track playing out of your TIDAL collection",
+            Action::AddToPlaylist => "Add the track playing to one of your playlists",
+            Action::GoToAlbum => "Open the album the track playing is on",
+            Action::GoToArtist => "Open the page of the track playing's artist",
+            Action::Radio => "A mix of tracks like the track playing",
+            Action::Lyrics => "The words of the track playing",
+            Action::CopyLink => "Copy the tidal.com address of the track playing",
+            a => a.help(),
+        }
+    }
+
+    /// The help text for the selection.
     pub fn help(self) -> &'static str {
         match self {
             Action::PlayPause => "Pause the track, or carry on playing it",

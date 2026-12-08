@@ -31,6 +31,9 @@ pub struct Settings {
     pub lyrics_search: bool,
     /// Lyrics searches go to Genius. What's typed is sent there.
     pub lyrics_online: bool,
+    /// Shortcuts that act on an item (Add to playlist, Lyrics, Copy link...) take the track
+    /// playing, leaving the selection to the context menu. Off: they take the selection.
+    pub shortcuts_follow_playing: bool,
 }
 
 /// Where the queue shows. The main view always has the search and its results, and the
@@ -75,6 +78,8 @@ impl Default for Settings {
             // On, also for settings files from before they existed.
             lyrics_search: true,
             lyrics_online: true,
+            // On, also for settings files from before it existed.
+            shortcuts_follow_playing: true,
         }
     }
 }
@@ -118,6 +123,7 @@ mod tests {
         assert_eq!(s.update_channel, UpdateChannel::Stable);
         assert_eq!(s.layout, Layout::default());
         assert!(s.lyrics_search && s.lyrics_online, "an older file gets lyrics search");
+        assert!(s.shortcuts_follow_playing, "an older file has shortcuts follow the track playing");
         let s: Settings = serde_json::from_str(r#"{"layout":{"queue_in_main":false}}"#).unwrap();
         assert!(!s.layout.queue_in_main && s.layout.queue_in_player);
     }

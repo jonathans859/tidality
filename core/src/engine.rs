@@ -168,6 +168,8 @@ pub enum Command {
     SetLayout(Layout),
     /// Whether searching by lyrics is offered, and whether it may ask Genius.
     SetLyricsSearch { enabled: bool, online: bool },
+    /// Whether item shortcuts take the track playing. Kept in the settings for the front end.
+    SetShortcutsFollowPlaying(bool),
     /// Answered by [`Event::Position`].
     QueryPosition,
 }
@@ -1246,6 +1248,10 @@ impl Core {
             Command::SetLyricsSearch { enabled, online } => {
                 self.settings.lyrics_search = enabled;
                 self.settings.lyrics_online = online;
+                self.save_settings();
+            }
+            Command::SetShortcutsFollowPlaying(on) => {
+                self.settings.shortcuts_follow_playing = on;
                 self.save_settings();
             }
             Command::QueryPosition => {
