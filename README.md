@@ -10,7 +10,7 @@ Status: **Phase 7 (folders, lyrics, biographies), plus lyrics search**. The app 
 
 - `tidality_setup.exe`: the Windows installer. It installs for your user account only, so it needs no administrator rights, into `%LOCALAPPDATA%\Programs\Tidality`, with a Start menu entry. Its option *Open tidal:// links with Tidality* (on by default) makes `tidal://` links, such as tidal.com's "Open in app", open in Tidality instead of the TIDAL app; uninstalling removes that again.
 - `tidality.zip`: the same program to run from any folder. It keeps its settings beside itself.
-- `tidality.dmg`: the macOS app, for Apple Silicon Macs. Drag Tidality to Applications. It registers for `tidal://` links.
+- `tidality.dmg`: the macOS app, for Apple Silicon Macs, signed with a Developer ID and notarized by Apple. Drag Tidality to Applications. It registers for `tidal://` links.
 
 **Updates.** At start, Tidality checks for a newer version without saying anything, and offers it once no dialog or menu is open; *Tidality, Check for updates…* checks out loud. An update installs the way Tidality was installed (installer, zip or disk image), only if its signature matches the key built into Tidality, then restarts it and says the new version. *Settings* can turn the check off, or switch to *Development builds*, one for every change to the code (the rolling ["latest" pre-release](https://github.com/jonathans859/tidality/releases/tag/latest)).
 
@@ -236,7 +236,6 @@ Nothing here is scheduled; each would be a phase of its own, picked when it's wa
 - **Sort and filter** the lists.
 - **Credits:** who wrote, produced and played on a track.
 - **Playback reporting:** find out whether Tidality can tell TIDAL what you play, so it counts in your history and recommendations.
-- **The first release, v0.1.0:** waits for a Developer ID certificate, so the macOS build can be notarized.
 - **iOS:** a SwiftUI app with VoiceOver over the same Rust core, through UniFFI. It would be installed on your own devices or through TestFlight, as App Review is unlikely to accept an unofficial TIDAL client.
 
 ## License
